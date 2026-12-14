@@ -21,6 +21,7 @@ for arg in "$@"; do
       echo "  --adminFirstname=NAME --adminLastname=NAME --adminEmail=EMAIL --adminUser=USER --adminPassword=PASS"
       echo "  --language=CODE --currency=CODE --timezone=TZ --useRewrites=1|0 --local=true|false --sampledata=true|false --startOpenSearch=true|false"
       echo "  --searchHost=HOST --searchPort=PORT   (OpenSearch, default localhost:9200)"
+      echo "  --webServer=apache|nginx|auto         (auto = the one running/installed, else apache)"
       exit 0 ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
     *) echo "Unknown arg: $arg (use --help)"; exit 1 ;;
@@ -76,7 +77,7 @@ get_yn "sampledata" "y" "Install sample data?"
 get_yn "startOpenSearch" "y" "Start OpenSearch automatically?"
 searchHost="${OVERRIDES[searchHost]:-localhost}"; searchPort="${OVERRIDES[searchPort]:-9200}"
 echo ""; echo "=========================================="; echo "  CONFIRM INSTALL"; echo "=========================================="
-echo "Project Dir : $projectDir"; echo "Host        : $host"; echo "URL         : $baseUrl"
+echo "Project Dir : $projectDir"; echo "Host        : $host"; echo "URL         : $baseUrl"; echo "Web server  : ${OVERRIDES[webServer]:-auto}"
 echo "DB          : $dbName @ $dbHost (user: $dbUser)"; echo "Admin       : $adminUser / $adminEmail"
 echo "Language    : $language | Currency: $currency | Timezone: $timezone"; echo "Local       : $local | Sample Data: $sampledata"
 echo "=========================================="
@@ -108,6 +109,8 @@ else
   echo "        Install/start OpenSearch 2.x first, or point to one with --searchHost=HOST --searchPort=PORT"
   exit 1
 fi
+choose_webserver "${OVERRIDES[webServer]:-auto}"
+check_webserver_conflict
 echo "=== Checking system requirements ==="
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 php_ext_loaded() { php -m | grep -qi "^$1$"; }
@@ -138,8 +141,7 @@ for ext in "${!PHP_EXTS[@]}"; do
 done
 if command_exists composer; then echo "[SKIP] composer already installed: $(composer --version | head -1)";
 else echo "[INSTALL] composer missing - installing..."; sudo apt-get install -y curl; php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');"; php composer-setup.php --install-dir=/usr/local/bin --filename=composer; rm composer-setup.php; echo "[OK] composer installed"; fi
-if command_exists apache2; then echo "[SKIP] apache2 already installed"; else echo "[INSTALL] apache2 missing - installing..."; sudo apt-get install -y apache2; fi
-sudo systemctl enable apache2; sudo systemctl start apache2 || true
+webserver_setup "$PHP_WANTED"
 if command_exists mysql; then echo "[SKIP] mysql already installed"; else echo "[INSTALL] mysql missing - installing mysql-server..."; sudo apt-get install -y mysql-server; fi
 sudo systemctl enable mysql; sudo systemctl start mysql || true
 for tool in git unzip zip; do
@@ -147,21 +149,6 @@ for tool in git unzip zip; do
 done
 echo "=== All checks done, continuing to Magento install ==="; echo ""
 hosts_add "$host"
-sudo tee "/etc/apache2/sites-available/$projectDir.conf" > /dev/null <<EOF
-<VirtualHost *:80>
-    ServerAdmin webmaster@localhost
-    DocumentRoot $webRoot/pub
-    ServerName $host
-    <Directory $webRoot>
-        Options FollowSymlinks
-        AllowOverride All
-        Require all granted
-    </Directory>
-    ErrorLog \${APACHE_LOG_DIR}/error.log
-    CustomLog \${APACHE_LOG_DIR}/access.log combined
-</VirtualHost>
-EOF
-sudo a2ensite "$projectDir.conf"; sudo a2enmod rewrite; sudo systemctl reload apache2; echo "[OK] Apache vhost created: $host"
 mysql_login "$dbUser" "$dbPassword" "$dbHost"
 db_sql -e "CREATE DATABASE IF NOT EXISTS \`$dbName\`"; echo "[OK] Database $dbName ready"
 if [ "${DELETE_OLD_WEBROOT:-false}" = true ]; then sudo rm -rf "$webRoot"; echo "[OK] Deleted old $webRoot"; fi
@@ -174,6 +161,8 @@ cd "$webRoot"
 # bin/magento sampledata:deploy runs its own composer and reads ./auth.json from the project root
 if [ -f "$SCRIPT_DIR/auth.json" ]; then sudo install -o www-data -g www-data -m 600 "$SCRIPT_DIR/auth.json" ./auth.json; echo "[OK] Copied auth.json into project";
 else sudo cp "$COMPOSER_HOME_DIR/auth.json" ./auth.json && sudo chown www-data:www-data ./auth.json && sudo chmod 600 ./auth.json; fi
+# Site config is written now: the Nginx site includes $webRoot/nginx.conf.sample, which create-project just made
+site_write m2 "$projectDir" "$host" "$webRoot" "$PHP_WANTED"
 sudo find var generated vendor pub/static pub/media app/etc -type f -exec chmod g+w {} + 2>/dev/null || true
 sudo find var generated vendor pub/static pub/media app/etc -type d -exec chmod g+ws {} + 2>/dev/null || true
 sudo chown -R www-data:www-data .; sudo chmod u+x bin/magento

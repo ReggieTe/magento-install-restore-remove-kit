@@ -14,7 +14,7 @@ declare -A OVERRIDES=()
 for arg in "$@"; do
   case "$arg" in
     --defaults|--non-interactive|--yes|-y) NON_INTERACTIVE=true ;;
-    --help|-h) echo "Usage: ./install-openmage.sh [--defaults] [--projectDir=NAME] [--host=HOST] [--dbName=NAME] [--dbUser=USER] [--dbPassword=PASS] [--adminUser=USER] [--adminPassword=PASS] [--sampledata=true|false]"; exit 0 ;;
+    --help|-h) echo "Usage: ./install-openmage.sh [--defaults] [--projectDir=NAME] [--host=HOST] [--dbName=NAME] [--dbUser=USER] [--dbPassword=PASS] [--adminUser=USER] [--adminPassword=PASS] [--sampledata=true|false] [--webServer=apache|nginx|auto]"; exit 0 ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
     *) echo "Unknown arg: $arg"; exit 1 ;;
   esac
@@ -74,6 +74,8 @@ if [ -d "$webRoot" ]; then
 fi
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 php_ext_loaded() { php -m | grep -qi "^$1$"; }
+choose_webserver "${OVERRIDES[webServer]:-auto}"
+check_webserver_conflict
 sudo apt-get update -y
 # OpenMage LTS 20.x runs on PHP 8.1+; keep the PHP already installed (so a Magento 2 install on the
 # same machine keeps its 8.2/8.3), and only install 8.3 when PHP is missing or older than 8.1
@@ -98,33 +100,18 @@ for ext in "${!PHP_EXTS[@]}"; do
 done
 if command_exists composer; then echo "[SKIP] composer: $(composer --version | head -1)";
 else sudo apt-get install -y curl; php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');"; php composer-setup.php --install-dir=/usr/local/bin --filename=composer; rm composer-setup.php; fi
-if command_exists apache2; then echo "[SKIP] apache2"; else sudo apt-get install -y apache2; fi
-sudo systemctl enable apache2; sudo systemctl start apache2 || true
+webserver_setup "$PHP_WANTED"
 if command_exists mysql; then echo "[SKIP] mysql"; else sudo apt-get install -y mysql-server; fi
 sudo systemctl enable mysql; sudo systemctl start mysql || true
 for tool in git unzip zip; do if command_exists $tool; then echo "[SKIP] $tool"; else sudo apt-get install -y $tool; fi; done
 echo "[INFO] OpenMage does NOT need OpenSearch - skipping"
 hosts_add "$host"
-sudo tee "/etc/apache2/sites-available/$projectDir.conf" > /dev/null <<EOF
-<VirtualHost *:80>
-    ServerAdmin webmaster@localhost
-    DocumentRoot $webRoot
-    ServerName $host
-    <Directory $webRoot>
-        Options FollowSymlinks
-        AllowOverride All
-        Require all granted
-    </Directory>
-    ErrorLog \${APACHE_LOG_DIR}/error.log
-    CustomLog \${APACHE_LOG_DIR}/access.log combined
-</VirtualHost>
-EOF
-sudo a2ensite "$projectDir.conf"; sudo a2enmod rewrite; sudo systemctl reload apache2
 mysql_login "$dbUser" "$dbPassword" "$dbHost"
 db_sql -e "CREATE DATABASE IF NOT EXISTS \`$dbName\`"
 if [ "${DELETE_OLD_WEBROOT:-false}" = true ]; then sudo rm -rf "$webRoot"; echo "[OK] Deleted old $webRoot"; fi
 sudo -u www-data composer create-project --no-interaction openmage/magento-lts "$webRoot" --no-dev
-cd "$webRoot"; sudo chown -R www-data:www-data .; sudo chmod -R g+w var/ media/ app/etc/ 2>/dev/null || true
+cd "$webRoot"; site_write om "$projectDir" "$host" "$webRoot" "$PHP_WANTED"
+sudo chown -R www-data:www-data .; sudo chmod -R g+w var/ media/ app/etc/ 2>/dev/null || true
 sudo -u www-data php -f install.php -- --license_agreement_accepted "yes" --locale "$language" --timezone "$timezone" --default_currency "$currency" --db_host "$dbHost" --db_name "$dbName" --db_user "$dbUser" --db_pass "$dbPassword" --url "$baseUrl" --use_rewrites "yes" --use_secure "no" --secure_base_url "" --use_secure_admin "no" --admin_firstname "$adminFirstname" --admin_lastname "$adminLastname" --admin_email "$adminEmail" --admin_username "$adminUser" --admin_password "$adminPassword"
 if [ "$sampledata" = true ]; then echo "[INFO] Installing OpenMage sample data..."; sudo -u www-data php -f shell/openmage-sample-data.php -- install 2>/dev/null || echo "[WARN] Sample data installer not found - install manually from Admin > System > Import"; fi
 sudo chown -R www-data:www-data .; sudo chmod -R g+w var/ media/ app/etc/

@@ -99,6 +99,7 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
     <div><label>Language</label><input id="m2-lang" value="en_US"></div>
     <div><label>Currency</label><input id="m2-currency" value="USD"></div>
     <div><label>Timezone</label><input id="m2-tz" value="America/Chicago"></div>
+    <div><label>Web server</label><select id="m2-ws"><option value="auto">auto (running/installed, else Apache)</option><option value="apache">Apache (mod_php)</option><option value="nginx">Nginx (PHP-FPM)</option></select></div>
   </div><br>
   <div class="grid">
     <label class="check"><input type="checkbox" id="m2-local" checked> Local mode (disable 2FA)</label>
@@ -115,6 +116,7 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
     <div><label>Admin User</label><input id="om-adminuser" value="admin"></div>
     <div><label>Admin Password</label><input id="om-adminpass" type="password" value="admin123"></div>
     <div><label>Admin Email</label><input id="om-adminemail" value="admin@your-domain.com"></div>
+    <div><label>Web server</label><select id="om-ws"><option value="auto">auto (running/installed, else Apache)</option><option value="apache">Apache (mod_php)</option><option value="nginx">Nginx (PHP-FPM)</option></select></div>
   </div><br>
   <label class="check"><input type="checkbox" id="om-sample" checked> Install sample data</label><br>
   <button class="btn btn-install" onclick="doInstall('openmage')">Install OpenMage</button>
@@ -128,6 +130,7 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
     <div><label>Branch</label><input id="ex-branch" value="main"></div>
     <div><label>Env file to copy</label><input id="ex-env" value="bk/env.php"></div>
     <div><label>DB Password</label><input id="ex-dbpass" type="password" value="Magento_2"></div>
+    <div><label>Web server</label><select id="ex-ws"><option value="auto">auto (running/installed, else Apache)</option><option value="apache">Apache (mod_php)</option><option value="nginx">Nginx (PHP-FPM)</option></select></div>
   </div><br>
   <div class="grid">
     <label class="check"><input type="checkbox" id="ex-skipComposer"> Skip composer install</label>
@@ -141,6 +144,7 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
   <div class="grid">
     <div><label>Magento 2 Project</label><input id="both-m2" value="magento2"></div>
     <div><label>OpenMage Project</label><input id="both-om" value="openmage"></div>
+    <div><label>Web server</label><select id="both-ws"><option value="auto">auto (running/installed, else Apache)</option><option value="apache">Apache (mod_php)</option><option value="nginx">Nginx (PHP-FPM)</option></select></div>
   </div><br>
   <button class="btn btn-install" onclick="doInstall('both')">Install Both</button>
 </section>
@@ -170,6 +174,7 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
     <div><label>Repo URL (existing only)</label><input id="re-repo" value="https://github.com/your-org/your-repo.git"></div>
     <div><label>Branch</label><input id="re-branch" value="main"></div>
     <div><label>DB Password</label><input id="re-dbpass" type="password" value="Magento_2"></div>
+    <div><label>Web server</label><select id="re-ws"><option value="auto">auto (running/installed, else Apache)</option><option value="apache">Apache (mod_php)</option><option value="nginx">Nginx (PHP-FPM)</option></select></div>
     <div style="grid-column:1/-1"><label>Type project name to confirm *</label><input id="re-confirm" placeholder="Type exactly: my-project"></div>
   </div><br>
   <label class="check"><input type="checkbox" id="re-keepDb"> Keep DB on reinstall</label><br>
@@ -183,13 +188,14 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
     <div><label>Host</label><input id="rs-host" value="my-project.magento.com.local"></div>
     <div><label>DB Name</label><input id="rs-db" value="my-project"></div>
     <div><label>DB Password (THIS machine)</label><input id="rs-dbpass" type="password" value="Magento_2"></div>
+    <div><label>Web server</label><select id="rs-ws"><option value="auto">auto (running/installed, else Apache)</option><option value="apache">Apache (mod_php)</option><option value="nginx">Nginx (PHP-FPM)</option></select></div>
   </div><br>
   <div class="grid">
     <label class="check"><input type="checkbox" id="rs-skipDb"> Skip DB restore</label>
     <label class="check"><input type="checkbox" id="rs-skipFiles"> Skip files restore</label>
     <label class="check"><input type="checkbox" id="rs-skipVhost"> Skip vhost/hosts</label>
     <label class="check"><input type="checkbox" id="rs-skipBuild"> Skip rebuild</label>
-    <label class="check"><input type="checkbox" id="rs-force" checked> Overwrite existing project</label>
+    <label class="check"><input type="checkbox" id="rs-force" checked> Replace existing project/DB (backed up first)</label>
   </div><br>
   <button class="btn" style="background:#059669;color:#fff" onclick="doRestore()">Restore Backup</button>
   <p class="small">Tip: On a different machine, upload the backup folder to /tmp/ first via scp, then paste its path here.<br><code>scp -r ~/magento-backups/my-project-.../ user@new-machine:/tmp/</code></p>
@@ -225,10 +231,10 @@ async function refreshLog(){
 function clearLog(){document.getElementById('log').textContent='Cleared.'}
 async function doInstall(platform){
   let data={platform};
-  if(platform==='magento2'){ data={platform,projectDir:v('m2-project'),host:v('m2-host'),dbPassword:v('m2-dbpass'),adminUser:v('m2-adminuser'),adminPassword:v('m2-adminpass'),adminEmail:v('m2-adminemail'),language:v('m2-lang'),currency:v('m2-currency'),timezone:v('m2-tz'),local:c('m2-local'),sampledata:c('m2-sample')}; }
-  else if(platform==='openmage'){ data={platform,projectDir:v('om-project'),host:v('om-host'),dbPassword:v('om-dbpass'),adminUser:v('om-adminuser'),adminPassword:v('om-adminpass'),adminEmail:v('om-adminemail'),sampledata:c('om-sample')}; }
-  else if(platform==='existing'){ data={platform,projectDir:v('ex-project'),host:v('ex-host'),repoUrl:v('ex-repo'),branch:v('ex-branch'),envFile:v('ex-env'),dbPassword:v('ex-dbpass'),skipComposer:c('ex-skipComposer'),skipDbCreate:c('ex-skipDb'),skipVhost:c('ex-skipVhost')}; }
-  else if(platform==='both'){ data={platform,m2Project:v('both-m2'),omProject:v('both-om')}; }
+  if(platform==='magento2'){ data={platform,projectDir:v('m2-project'),host:v('m2-host'),dbPassword:v('m2-dbpass'),adminUser:v('m2-adminuser'),adminPassword:v('m2-adminpass'),adminEmail:v('m2-adminemail'),language:v('m2-lang'),currency:v('m2-currency'),timezone:v('m2-tz'),webServer:v('m2-ws'),local:c('m2-local'),sampledata:c('m2-sample')}; }
+  else if(platform==='openmage'){ data={platform,projectDir:v('om-project'),host:v('om-host'),dbPassword:v('om-dbpass'),adminUser:v('om-adminuser'),adminPassword:v('om-adminpass'),adminEmail:v('om-adminemail'),webServer:v('om-ws'),sampledata:c('om-sample')}; }
+  else if(platform==='existing'){ data={platform,projectDir:v('ex-project'),host:v('ex-host'),repoUrl:v('ex-repo'),branch:v('ex-branch'),envFile:v('ex-env'),dbPassword:v('ex-dbpass'),webServer:v('ex-ws'),skipComposer:c('ex-skipComposer'),skipDbCreate:c('ex-skipDb'),skipVhost:c('ex-skipVhost')}; }
+  else if(platform==='both'){ data={platform,m2Project:v('both-m2'),omProject:v('both-om'),webServer:v('both-ws')}; }
   if(!data.projectDir && platform!=='both'){alert('Project Dir is required');return}
   const j=await post('/api/install',data); startPoll(j.job_id);
 }
@@ -243,14 +249,14 @@ async function doReinstall(){
   const proj=v('re-project'), conf=v('re-confirm');
   if(!proj){alert('Project is required');return}
   if(conf!==proj){alert("Type '"+proj+"' exactly to confirm reinstall.");return}
-  const data={platform:v('re-platform'),projectDir:proj,repoUrl:v('re-repo'),branch:v('re-branch'),dbPassword:v('re-dbpass'),keepDb:c('re-keepDb')};
+  const data={platform:v('re-platform'),projectDir:proj,repoUrl:v('re-repo'),branch:v('re-branch'),dbPassword:v('re-dbpass'),webServer:v('re-ws'),keepDb:c('re-keepDb')};
   const j=await post('/api/reinstall',data); startPoll(j.job_id);
 }
 async function doRestore(){
   const backup=v('rs-backup'), proj=v('rs-project');
   if(!backup){alert('Backup path is required');return}
   if(!proj){alert('Project Dir is required');return}
-  const data={backup,projectDir:proj,host:v('rs-host'),dbName:v('rs-db'),dbPassword:v('rs-dbpass'),skipDb:c('rs-skipDb'),skipFiles:c('rs-skipFiles'),skipVhost:c('rs-skipVhost'),skipBuild:c('rs-skipBuild'),force:c('rs-force')};
+  const data={backup,projectDir:proj,host:v('rs-host'),dbName:v('rs-db'),dbPassword:v('rs-dbpass'),webServer:v('rs-ws'),skipDb:c('rs-skipDb'),skipFiles:c('rs-skipFiles'),skipVhost:c('rs-skipVhost'),skipBuild:c('rs-skipBuild'),force:c('rs-force')};
   const j=await post('/api/restore',data); startPoll(j.job_id);
 }
 ['m2-project','om-project','ex-project','un-project','re-project','rs-project'].forEach(id=>{
@@ -309,6 +315,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "Another job is still running - wait for it to finish."}, 409); return
             prune_jobs()
         job_id = new_job_id(); cmd = ""
+        ws = data.get("webServer", "auto"); ws = ws if ws in ("auto", "apache", "nginx") else "auto"
         if self.path == "/api/install":
             platform = data.get("platform","magento2")
             if platform == "both":
@@ -328,6 +335,11 @@ class Handler(BaseHTTPRequestHandler):
             cmd = (f"./restore.sh --defaults --backup={shell_quote(data.get('backup',''))} --projectDir={shell_quote(data.get('projectDir',''))} --host={shell_quote(data.get('host',''))} --dbName={shell_quote(data.get('dbName',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} " + ("--skipDb " if data.get("skipDb") else "") + ("--skipFiles " if data.get("skipFiles") else "") + ("--skipVhost " if data.get("skipVhost") else "") + ("--skipBuild " if data.get("skipBuild") else "") + ("--force " if data.get("force") else ""))
         else:
             self.send_response(404); self.end_headers(); return
+        if self.path in ("/api/install", "/api/reinstall", "/api/restore"):
+            if " && " in cmd:   # "both": two installer calls
+                cmd = cmd.replace(" && ", f" --webServer={ws} && ") + f" --webServer={ws}"
+            else:
+                cmd = cmd.rstrip() + f" --webServer={ws}"
         jobs[job_id] = {"status":"queued","log":"","cmd":redact(cmd),"started":time.time(),"code":None}
         threading.Thread(target=run_job, args=(job_id, cmd), daemon=True).start()
         self.send_json({"job_id": job_id, "cmd": redact(cmd)})

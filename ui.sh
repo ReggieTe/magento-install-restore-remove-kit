@@ -94,6 +94,12 @@ run_with_gauge() {
   fi
   return 0
 }
+ask_webserver() {
+  WEB_SERVER=$(menu "Web server" "Which web server should serve the site?" \
+    "auto" "Auto (the one running/installed, else Apache)" \
+    "apache" "Apache (mod_php)" \
+    "nginx" "Nginx (PHP-FPM)") || return 1
+}
 ask_install_settings() {
   local platform="$1"
   if [ "$platform" = "both" ]; then
@@ -114,7 +120,8 @@ ask_install_settings() {
   ADMIN_PASS=$(passwordbox "Admin" "Admin password:" "admin123") || return 1
   if yesno "Options" "Install sample data?"; then SAMPLE="true"; else SAMPLE="false"; fi
   if yesno "Options" "Local dev mode? (disables 2FA, Magento 2 only)"; then LOCAL="true"; else LOCAL="false"; fi
-  local summary="Platform: $platform\nProject: $PROJECT_DIR\nHost: $PROJECT_DIR.magento.com.local\nDB: $PROJECT_DIR\nAdmin: $ADMIN_USER\nSample data: $SAMPLE\nLocal: $LOCAL"
+  ask_webserver || return 1
+  local summary="Web server: $WEB_SERVER\nPlatform: $platform\nProject: $PROJECT_DIR\nHost: $PROJECT_DIR.magento.com.local\nDB: $PROJECT_DIR\nAdmin: $ADMIN_USER\nSample data: $SAMPLE\nLocal: $LOCAL"
   [ "$platform" = "both" ] && summary="$summary\nOpenMage project: $OM_PROJECT"
   [ "$platform" = "existing" ] && summary="$summary\nRepo: $REPO_URL\nBranch: $BRANCH\nEnv: $ENV_FILE"
   if ! yesno "Confirm Install" "$summary\n\nProceed?"; then return 1; fi
@@ -137,7 +144,8 @@ ask_restore_settings() {
   [ -z "$BACKUP_PATH" ] && return 1
   PROJECT_DIR=$(inputbox "Restore" "Restore to project dir:" "my-project") || return 1
   DB_PASSWORD=$(passwordbox "Restore" "DB Password for THIS machine:" "Magento_2") || return 1
-  if ! yesno "Confirm Restore" "Restore backup:\n\nFrom: $BACKUP_PATH\nTo: /var/www/html/$PROJECT_DIR\nDB: $PROJECT_DIR\n\nProceed? (will overwrite if exists)"; then return 1; fi
+  ask_webserver || return 1
+  if ! yesno "Confirm Restore" "Restore backup:\n\nFrom: $BACKUP_PATH\nTo: /var/www/html/$PROJECT_DIR\nDB: $PROJECT_DIR\nWeb server: $WEB_SERVER\n\nIf the project or DB already exist, they are backed up to ~/magento-backups first, then replaced.\n\nProceed?"; then return 1; fi
   return 0
 }
 while true; do
@@ -157,7 +165,7 @@ while true; do
       [ "$ACTION" = "install-existing" ] && PLATFORM="existing"
       [ "$ACTION" = "install-both" ] && PLATFORM="both"
       if ask_install_settings "$PLATFORM"; then
-        ARGS=(--defaults --platform="$PLATFORM" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL")
+        ARGS=(--defaults --platform="$PLATFORM" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL" --webServer="$WEB_SERVER")
         if [ "$PLATFORM" = "both" ]; then ARGS+=(--m2Project="$PROJECT_DIR" --omProject="$OM_PROJECT"); else ARGS+=(--projectDir="$PROJECT_DIR"); fi
         [ "$PLATFORM" = "existing" ] && ARGS+=(--repoUrl="$REPO_URL" --branch="$BRANCH" --envFile="$ENV_FILE")
         LOG="/tmp/magento-install-$PROJECT_DIR.log"
@@ -174,14 +182,14 @@ while true; do
       if ask_install_settings "existing"; then
         KEEP=(); if yesno "Reinstall" "Keep DB on reinstall?"; then KEEP=(--keepDb); fi
         LOG="/tmp/magento-reinstall-$PROJECT_DIR.log"
-        ARGS=(--reinstall --defaults --platform=existing --projectDir="$PROJECT_DIR" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL" --repoUrl="$REPO_URL" --branch="$BRANCH" --envFile="$ENV_FILE" "${KEEP[@]}")
+        ARGS=(--reinstall --defaults --platform=existing --projectDir="$PROJECT_DIR" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL" --repoUrl="$REPO_URL" --branch="$BRANCH" --envFile="$ENV_FILE" --webServer="$WEB_SERVER" "${KEEP[@]}")
         if run_with_gauge "Reinstalling $PROJECT_DIR" "$LOG" ./install.sh "${ARGS[@]}"; then msgbox "Success" "Reinstall DONE: $PROJECT_DIR\nLog: $LOG"; fi
       fi
       ;;
     restore)
       if ask_restore_settings; then
         LOG="/tmp/magento-restore-$PROJECT_DIR.log"
-        if run_with_gauge "Restoring $PROJECT_DIR" "$LOG" ./restore.sh --defaults --backup="$BACKUP_PATH" --projectDir="$PROJECT_DIR" --dbPassword="$DB_PASSWORD" --force; then msgbox "Success" "Restore DONE: $PROJECT_DIR\n\nStore: http://$PROJECT_DIR.magento.com.local/\nLog: $LOG"; fi
+        if run_with_gauge "Restoring $PROJECT_DIR" "$LOG" ./restore.sh --defaults --backup="$BACKUP_PATH" --projectDir="$PROJECT_DIR" --dbPassword="$DB_PASSWORD" --webServer="$WEB_SERVER" --force; then msgbox "Success" "Restore DONE: $PROJECT_DIR\n\nStore: http://$PROJECT_DIR.magento.com.local/\nLog: $LOG"; fi
       fi
       ;;
     quit|*) break ;;

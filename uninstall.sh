@@ -24,7 +24,7 @@ for arg in "$@"; do
     --defaults|--non-interactive|--yes|-y) NON_INTERACTIVE=true ;;
     --help|-h)
       echo "Usage: ./uninstall.sh --projectDir=NAME [options]"
-      echo "  --host=HOST --dbName=NAME --dbUser=USER --dbPassword=PASS"
+      echo "  --host=HOST --dbName=NAME --dbUser=USER --dbPassword=PASS --dbHost=HOST"
       echo "  --keepDb --keepFiles --keepVhost --keepHosts --backupDir=PATH --noBackup --defaults"
       echo "Backup: files.tar.gz + files.zip + db.sql.gz + db.zip + vhost.conf + env.php + RESTORE.txt"
       exit 0 ;;
@@ -48,8 +48,10 @@ check_host_name "$host"
 dbName=$(get_override "dbName" ""); [ -n "$dbName" ] || dbName="$projectDir"
 check_db_name "$dbName"
 dbUser=$(get_override "dbUser" "root")
-dbPassword=$(get_override "dbPassword" "Magento_2")
-mysql_login "$dbUser" "$dbPassword"
+# MAGENTOKIT_DB_PASSWORD lets other scripts (restore.sh) pass the password without putting it on the command line
+dbPassword=$(get_override "dbPassword" "${MAGENTOKIT_DB_PASSWORD:-Magento_2}")
+dbHost=$(get_override "dbHost" "localhost")
+mysql_login "$dbUser" "$dbPassword" "$dbHost"
 keepDb=$(get_override "keepDb" "false")
 keepFiles=$(get_override "keepFiles" "false")
 keepVhost=$(get_override "keepVhost" "false")
@@ -61,12 +63,12 @@ doBackup="true"
 if [ -n "${OVERRIDES[noBackup]+x}" ] || [ -n "${OVERRIDES[skipBackup]+x}" ]; then doBackup="false"; fi
 if [ "$(get_override "backup" "true")" = "false" ]; then doBackup="false"; fi
 webRoot=/var/www/html/$projectDir
-vhostFile=/etc/apache2/sites-available/$projectDir.conf
+vhostFile=$(site_existing "$projectDir" | head -n 1)   # Apache or Nginx site config, whichever exists
 stamp=$(date +%Y%m%d-%H%M%S)
 backupPath="$backupDir/${projectDir}-${stamp}"
 echo "=========================================="; echo "  UNINSTALL - BACKUP FIRST, THEN DELETE"; echo "=========================================="
 echo "Project Dir : $webRoot $([ "$keepFiles" = "true" ] && echo "[KEPT]")"
-echo "Vhost       : $vhostFile $([ "$keepVhost" = "true" ] && echo "[KEPT]")"
+echo "Site config : ${vhostFile:-none found} $([ "$keepVhost" = "true" ] && echo "[KEPT]")"
 echo "Hosts entry : $host $([ "$keepHosts" = "true" ] && echo "[KEPT]")"
 echo "Database    : $dbName $([ "$keepDb" = "true" ] && echo "[KEPT]")"
 echo "Backup      : $doBackup $([ "$doBackup" = "true" ] && echo "-> $backupPath")"
@@ -116,7 +118,7 @@ if [ "$doBackup" = "true" ]; then
     fi
   else echo "[SKIP] DB backup - keeping DB"; fi
   echo "[BACKUP] Config: vhost + env.php -> $backupPath/"
-  [ -f "$vhostFile" ] && sudo cp "$vhostFile" "$backupPath/vhost.conf" || true
+  if [ -n "$vhostFile" ]; then sudo cp "$vhostFile" "$backupPath/vhost.conf"; vhostServer=$(site_config_server "$vhostFile"); else vhostServer=none; fi
   [ -f "$webRoot/app/etc/env.php" ] && sudo cp "$webRoot/app/etc/env.php" "$backupPath/env.php" || true
   sudo tee "$backupPath/RESTORE.txt" > /dev/null <<EOF
 Backup created: $stamp
@@ -126,6 +128,7 @@ DB: $dbName
 Files: files.tar.gz (Linux) + files.zip (Windows/portable)
 DB dump: db.sql.gz (Linux) + db.zip (Windows/portable)
 Vhost: vhost.conf
+Webserver: $vhostServer
 Env: env.php
 
 TO RESTORE (same or different machine):
@@ -137,9 +140,12 @@ MANUAL RESTORE (Linux):
   sudo tar -xzf $backupPath/files.tar.gz -C /var/www/html/
   sudo mysql -u $dbUser -p -e "CREATE DATABASE IF NOT EXISTS \`$dbName\`;"
   zcat $backupPath/db.sql.gz | sudo mysql -u $dbUser -p $dbName
+  # Apache:
   sudo cp $backupPath/vhost.conf /etc/apache2/sites-available/$projectDir.conf
-  sudo a2ensite $projectDir.conf
-  sudo systemctl reload apache2
+  sudo a2ensite $projectDir.conf && sudo systemctl reload apache2
+  # Nginx:
+  sudo cp $backupPath/vhost.conf /etc/nginx/sites-available/$projectDir.conf
+  sudo ln -s /etc/nginx/sites-available/$projectDir.conf /etc/nginx/sites-enabled/ && sudo nginx -t && sudo systemctl reload nginx
   echo "127.0.0.1       $host" | sudo tee -a /etc/hosts
   sudo cp $backupPath/env.php /var/www/html/$projectDir/app/etc/env.php
 
@@ -153,7 +159,10 @@ else
   if [ "$NON_INTERACTIVE" = false ]; then read -p "Are you sure? Type YES to continue without backup: " noBackupConfirm; [ "$noBackupConfirm" = "YES" ] || { echo "Aborted."; exit 1; }; fi
 fi
 if [ "$keepVhost" = "false" ]; then
-  if [ -f "$vhostFile" ]; then echo "[REMOVE] Disabling vhost $projectDir.conf"; sudo a2dissite "$projectDir.conf" 2>/dev/null || true; sudo rm -f "$vhostFile"; sudo rm -f /etc/apache2/sites-enabled/$projectDir.conf 2>/dev/null || true; sudo systemctl reload apache2 || true; echo "[OK] Vhost removed"; else echo "[SKIP] Vhost not found"; fi
+  echo "[REMOVE] Site config for $projectDir"; site_remove "$projectDir"
+elif [ "$keepFiles" = "false" ] && grep -qs "include $webRoot/nginx.conf.sample" "/etc/nginx/sites-available/$projectDir.conf"; then
+  echo "[WARN] Keeping the Nginx site, but it includes $webRoot/nginx.conf.sample, which is being deleted:"
+  echo "       nginx will refuse to reload until the files are back or the site is removed"
 fi
 if [ "$keepHosts" = "false" ]; then
   hosts_remove "$host"

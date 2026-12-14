@@ -37,7 +37,11 @@ for arg in "$@"; do
       echo "  --skipFiles          Skip files restore"
       echo "  --skipVhost          Skip vhost/hosts restore"
       echo "  --skipBuild          Skip setup:upgrade + di:compile + static deploy"
-      echo "  --force              Overwrite existing project without asking"
+      echo "  --force              Replace an existing project/DB without asking (it is BACKED UP first"
+      echo "                       with uninstall.sh; nothing is replaced if that backup fails)"
+      echo "  --backupDir=PATH     Where that pre-restore backup goes (default: ~/magento-backups)"
+      echo "  --webServer=NAME     apache | nginx | auto (default auto: the one running/installed,"
+      echo "                       else the one the backup's site config was written for)"
       echo "  --defaults           Use defaults, no prompts"
       exit 0 ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
@@ -124,9 +128,9 @@ get_yn "skipDb" "n" "Skip DB restore?"
 get_yn "skipFiles" "n" "Skip files restore?"
 get_yn "skipVhost" "n" "Skip vhost/hosts restore?"
 get_yn "skipBuild" "n" "Skip rebuild (setup:upgrade + di:compile + static deploy)?"
-get_yn "force" "n" "Overwrite existing /var/www/html/$projectDir if it exists?"
+get_yn "force" "n" "If /var/www/html/$projectDir or DB '$dbName' already exist, back them up and replace them?"
+preBackupDir="${OVERRIDES[backupDir]:-$HOME/magento-backups}"
 webRoot="/var/www/html/$projectDir"
-vhostFile="/etc/apache2/sites-available/$projectDir.conf"
 echo ""; echo "=========================================="; echo "  CONFIRM RESTORE"; echo "=========================================="
 echo "Backup       : $backupInput"; echo "Backup dir   : $BACKUP_DIR"; echo "Restore to   : $webRoot"; echo "Host         : $host -> http://$host/"; echo "DB           : $dbName @ $dbHost (user: $dbUser)"; echo "Skip DB      : $skipDb | Skip Files: $skipFiles | Skip Vhost: $skipVhost | Skip Build: $skipBuild"
 echo "=========================================="
@@ -136,11 +140,36 @@ if ! command_exists tar; then sudo apt-get update -y && sudo apt-get install -y 
 if ! command_exists unzip; then sudo apt-get install -y unzip; fi
 if ! command_exists zip; then sudo apt-get install -y zip; fi
 if ! command_exists mysql; then echo "[WARN] mysql not found - DB restore will fail. Install mysql-server first."; fi
-if ! command_exists apache2; then echo "[WARN] apache2 not found - vhost restore will fail."; fi
-if [ -d "$webRoot" ] && [ "$skipFiles" = false ]; then
-  if [ "$force" = true ]; then echo "[AUTO] $webRoot exists - deleting (--force)"; sudo rm -rf "$webRoot";
-  elif [ "$NON_INTERACTIVE" = true ]; then echo "[ERROR] $webRoot already exists. Use --force to overwrite it, or --skipFiles to keep it."; exit 1;
-  else read -p "WARNING: $webRoot already exists. Delete it? (y/n) [n]: " del; del=${del:-n}; if [[ "$del" =~ ^[Yy]$ ]]; then sudo rm -rf "$webRoot"; else echo "Aborted. Use --force or --skipFiles to keep it."; exit 1; fi; fi
+if [ "$skipVhost" = false ]; then
+  # auto: the server running/installed here; on a bare machine, the one the backup's site config was written for
+  wsWanted="${OVERRIDES[webServer]:-auto}"
+  if [ "$wsWanted" = auto ] && ! _have apache2 && ! _have nginx && [ -f "$BACKUP_DIR/vhost.conf" ]; then wsWanted=$(site_config_server "$BACKUP_DIR/vhost.conf"); fi
+  choose_webserver "$wsWanted"
+  check_webserver_conflict
+fi
+# --- Project files or DB already here? Back them up with uninstall.sh BEFORE replacing anything ---
+existingFiles=false; existingDb=false
+if [ "$skipFiles" = false ] && [ -d "$webRoot" ]; then existingFiles=true; fi
+if [ "$skipDb" = false ]; then
+  dbFound=$(db_sql -N -B -e "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$dbName'") || { echo "[ERROR] Cannot connect to MySQL as '$dbUser' - check --dbUser / --dbPassword"; exit 1; }
+  if [ -n "$dbFound" ]; then existingDb=true; fi
+fi
+if [ "$existingFiles" = true ] || [ "$existingDb" = true ]; then
+  what=""; [ "$existingFiles" = true ] && what="$webRoot"; [ "$existingDb" = true ] && what="${what:+$what and }DB '$dbName'"
+  if [ "$force" != true ]; then
+    if [ "$NON_INTERACTIVE" = true ]; then echo "[ERROR] $what already exist(s). Use --force to back up and replace, or --skipFiles / --skipDb to keep them."; exit 1; fi
+    read -p "$what already exist(s). Back up and replace? (y/n) [n]: " rep; rep=${rep:-n}
+    [[ "$rep" =~ ^[Yy]$ ]] || { echo "Aborted. Nothing changed."; exit 1; }
+  fi
+  echo ""; echo "=== Backing up the current $what before replacing it ==="
+  preArgs=(--defaults --projectDir="$projectDir" --host="$host" --dbName="$dbName" --dbUser="$dbUser" --dbHost="$dbHost" --keepVhost --keepHosts --backupDir="$preBackupDir")
+  [ "$existingFiles" = true ] || preArgs+=(--keepFiles)
+  [ "$existingDb" = true ] || preArgs+=(--keepDb)
+  # uninstall.sh backs up first and deletes nothing if the backup fails; the password goes via the environment, not argv
+  if ! MAGENTOKIT_DB_PASSWORD="$dbPassword" "$SCRIPT_DIR/uninstall.sh" "${preArgs[@]}"; then
+    echo "[ERROR] Backup of the current project failed - nothing was replaced."; exit 1
+  fi
+  echo "[OK] Previous version backed up in $preBackupDir (newest $projectDir-* folder)"
 fi
 if [ "$skipFiles" = false ]; then
   echo ""; echo "=== Restoring Files ==="
@@ -208,36 +237,37 @@ else echo "[SKIP] DB restore"; fi
 if [ "$skipVhost" = false ]; then
   echo ""; echo "=== Restoring Vhost + Hosts ==="
   hosts_add "$host"
-  if [ -f "$BACKUP_DIR/vhost.conf" ]; then
-    echo "[RESTORE] vhost.conf -> $vhostFile"; sudo cp "$BACKUP_DIR/vhost.conf" "$vhostFile"
-    OLD_PROJECT=""; if [ -f "$BACKUP_DIR/RESTORE.txt" ]; then OLD_PROJECT=$(grep -i "^Project:" "$BACKUP_DIR/RESTORE.txt" | cut -d: -f2 | xargs); fi
-    OLD_HOST=""; if [ -f "$BACKUP_DIR/RESTORE.txt" ]; then OLD_HOST=$(grep -i "^Host:" "$BACKUP_DIR/RESTORE.txt" | cut -d: -f2 | xargs); fi
-    if [ -n "$OLD_PROJECT" ] && [ "$OLD_PROJECT" != "$projectDir" ]; then sudo sed -i "s|/var/www/html/$OLD_PROJECT|/var/www/html/$projectDir|g" "$vhostFile"; echo "[INFO] Vhost DocumentRoot updated: $OLD_PROJECT -> $projectDir"; fi
-    if [ -n "$OLD_HOST" ] && [ "$OLD_HOST" != "$host" ]; then
-      if [[ "$OLD_HOST" =~ ^[A-Za-z0-9.-]+$ ]]; then sudo sed -i -E "s/(ServerName|ServerAlias)([[:space:]]+)${OLD_HOST//./\\.}([[:space:]]|\$)/\1\2$host\3/" "$vhostFile"; echo "[INFO] Vhost ServerName updated: $OLD_HOST -> $host";
-      else fail "Old host '$OLD_HOST' in RESTORE.txt looks wrong - check ServerName in $vhostFile"; fi
-    fi
-    sudo sed -i "s|DocumentRoot .*|DocumentRoot $webRoot/pub|" "$vhostFile" 2>/dev/null || true
-    if [ ! -f "$webRoot/pub/index.php" ] && [ -f "$webRoot/index.php" ]; then sudo sed -i "s|DocumentRoot .*|DocumentRoot $webRoot|" "$vhostFile"; echo "[INFO] Detected OpenMage (no pub/index.php) - DocumentRoot set to $webRoot"; fi
+  restorePhp=$(php_version 2>/dev/null || true)
+  if [ -z "$restorePhp" ]; then fail "PHP is not installed - cannot set up the $WEBSERVER site (install PHP, then rerun with --skipFiles --skipDb)"
   else
-    echo "[CREATE] No vhost.conf in backup - creating new vhost for $host"
-    DOCROOT="$webRoot/pub"; if [ ! -f "$webRoot/pub/index.php" ] && [ -f "$webRoot/index.php" ]; then DOCROOT="$webRoot"; fi
-    sudo tee "$vhostFile" > /dev/null <<EOF
-<VirtualHost *:80>
-    ServerAdmin webmaster@localhost
-    DocumentRoot $DOCROOT
-    ServerName $host
-    <Directory $webRoot>
-        Options FollowSymlinks
-        AllowOverride All
-        Require all granted
-    </Directory>
-    ErrorLog \${APACHE_LOG_DIR}/error.log
-    CustomLog \${APACHE_LOG_DIR}/access.log combined
-</VirtualHost>
-EOF
+    webserver_setup "$restorePhp"
+    kind=$(site_kind "$webRoot"); vhostFile=$(site_file "$projectDir")
+    if [ -f "$BACKUP_DIR/vhost.conf" ] && [ "$(site_config_server "$BACKUP_DIR/vhost.conf")" = "$WEBSERVER" ]; then
+      # Same web server as the backup: keep its config (custom edits survive), fix paths/host/PHP socket
+      echo "[RESTORE] vhost.conf -> $vhostFile"; sudo cp "$BACKUP_DIR/vhost.conf" "$vhostFile"
+      OLD_PROJECT=""; if [ -f "$BACKUP_DIR/RESTORE.txt" ]; then OLD_PROJECT=$(grep -i "^Project:" "$BACKUP_DIR/RESTORE.txt" | cut -d: -f2 | xargs); fi
+      OLD_HOST=""; if [ -f "$BACKUP_DIR/RESTORE.txt" ]; then OLD_HOST=$(grep -i "^Host:" "$BACKUP_DIR/RESTORE.txt" | cut -d: -f2 | xargs); fi
+      if [ -n "$OLD_PROJECT" ] && [ "$OLD_PROJECT" != "$projectDir" ]; then
+        if [[ "$OLD_PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+          sudo sed -i -E "s#/var/www/html/$OLD_PROJECT([/;[:space:]]|\$)#/var/www/html/$projectDir\1#g; s#/var/log/nginx/$OLD_PROJECT\.#/var/log/nginx/$projectDir.#g" "$vhostFile"; echo "[INFO] Site paths updated: $OLD_PROJECT -> $projectDir"
+        else fail "Old project '$OLD_PROJECT' in RESTORE.txt looks wrong - check paths in $vhostFile"; fi
+      fi
+      if [ -n "$OLD_HOST" ] && [ "$OLD_HOST" != "$host" ]; then
+        if [[ "$OLD_HOST" =~ ^[A-Za-z0-9.-]+$ ]]; then sudo sed -i -E "s/(ServerName|ServerAlias|server_name)([[:space:]]+)${OLD_HOST//./\\.}([[:space:];]|\$)/\1\2$host\3/" "$vhostFile"; echo "[INFO] Site host updated: $OLD_HOST -> $host";
+        else fail "Old host '$OLD_HOST' in RESTORE.txt looks wrong - check the host name in $vhostFile"; fi
+      fi
+      if [ "$WEBSERVER" = apache ]; then
+        if [ "$kind" = om ]; then sudo sed -i "s|DocumentRoot .*|DocumentRoot $webRoot|" "$vhostFile"; else sudo sed -i "s|DocumentRoot .*|DocumentRoot $webRoot/pub|" "$vhostFile"; fi
+      else
+        sudo sed -i -E "s|unix:/run/php/php[0-9.]+-fpm\.sock|unix:/run/php/php$restorePhp-fpm.sock|g" "$vhostFile"   # PHP version on THIS machine
+        if [ "$kind" = m2 ]; then nginx_fastcgi_upstream "$restorePhp"; fi
+      fi
+      site_enable "$projectDir" || fail "$WEBSERVER rejected the restored site config $vhostFile"
+    else
+      if [ -f "$BACKUP_DIR/vhost.conf" ]; then echo "[INFO] Backup's site config is for $(site_config_server "$BACKUP_DIR/vhost.conf"), this machine uses $WEBSERVER - writing a new $WEBSERVER site"; else echo "[CREATE] No site config in backup - writing a new $WEBSERVER site"; fi
+      site_write "$kind" "$projectDir" "$host" "$webRoot" "$restorePhp" || fail "Could not set up the $WEBSERVER site for $projectDir"
+    fi
   fi
-  sudo a2ensite "$projectDir.conf" 2>/dev/null || true; sudo a2enmod rewrite 2>/dev/null || true; sudo systemctl reload apache2 || sudo service apache2 reload || true; echo "[OK] Vhost restored: $host -> $webRoot"
 else echo "[SKIP] Vhost/hosts restore"; fi
 if [ "$skipBuild" = false ] && [ -d "$webRoot" ] && [ -f "$webRoot/bin/magento" ]; then
   echo ""; echo "=== Rebuilding (setup:upgrade + di:compile + static deploy) ==="; cd "$webRoot"

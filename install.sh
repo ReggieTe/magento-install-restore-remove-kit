@@ -38,6 +38,7 @@ for arg in "$@"; do
       echo "  ./install.sh --defaults --platform=magento2"
       echo "  ./install.sh --defaults --platform=openmage"
       echo "  ./install.sh --defaults --platform=existing --projectDir=my-project"
+      echo "  ./install.sh --defaults --platform=magento2 --webServer=nginx    (apache | nginx | auto, default auto)"
       echo "  ./install.sh --defaults --platform=both [--m2Project=magento2] [--omProject=openmage]"
       echo ""
       echo "UNINSTALL (delegates to uninstall.sh):"

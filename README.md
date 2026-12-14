@@ -50,7 +50,7 @@ PORT="$PORT" HOST="$BIND" python3 "$SCRIPT_DIR/web-ui.py"
 
 1. [Quick Start](#quick-start)
 2. [Files](#files)
-3. [Common Flags](#common-flags)
+3. [Common Flags](#common-flags) · [Web Server: Apache or Nginx](#web-server-apache-or-nginx)
 4. [Mode 1: Fresh Magento 2 — Detailed](#mode-1-fresh-magento-2--detailed)
 5. [Mode 2: Fresh OpenMage — Detailed](#mode-2-fresh-openmage--detailed)
 6. [Mode 3: Existing Repo — Detailed](#mode-3-existing-repo--detailed)
@@ -142,6 +142,24 @@ Flag | Example | Description
 
 ---
 
+## Web Server: Apache or Nginx
+
+Every installer, `restore.sh` and both UIs take `--webServer=apache|nginx|auto` (default `auto`).
+
+- `auto` uses the server that is running, else the one installed, else **Apache**. On a bare machine, `restore.sh` uses whichever server the backup's site config was written for.
+- The installers stop early if the *other* server is running (both want port 80): use its flag, or stop it first (`sudo systemctl disable --now apache2` / `nginx`).
+
+ | Apache | Nginx
+PHP | `libapache2-mod-php<ver>` | `php<ver>-fpm` (socket `/run/php/php<ver>-fpm.sock`)
+Site file | `/etc/apache2/sites-available/<project>.conf` + `a2ensite` | `/etc/nginx/sites-available/<project>.conf` + link in `sites-enabled/`
+Magento 2 | `DocumentRoot <project>/pub`, `.htaccess` rules | `set $MAGE_ROOT <project>;` + `include <project>/nginx.conf.sample` (Magento's own config, from the project or `vendor/magento/magento2-base`). The PHP upstream `fastcgi_backend` it needs is defined once in `/etc/nginx/conf.d/magentokit-fastcgi.conf` (skipped if you already define it)
+OpenMage | `DocumentRoot <project>` | `root <project>;` with the usual Magento 1 rules: `/app`, `/lib`, `/var`, `/shell`, dot-files etc. denied, everything else routed to `index.php`
+Logs | `/var/log/apache2/` | `/var/log/nginx/<project>.access.log` / `.error.log`
+
+Every site change is checked (`apache2ctl configtest` / `nginx -t`) before reloading; if the check fails, the new site is disabled again so the server keeps running. Note: all Nginx Magento 2 sites share one PHP-FPM version (the upstream points at the PHP the last install used).
+
+---
+
 ## Mode 1: Fresh Magento 2 — Detailed
 
 ### When to use
@@ -192,7 +210,7 @@ PHP Version | `8.3`
    - Prints `[INFO] php.ini: <path>` for reference.
 2. *Confirm:* In interactive mode, prints all settings and asks `Proceed? (y/n) [y]`. In `--defaults`, auto-proceeds.
 3. *Hosts:* If the exact host name is not already in `/etc/hosts` (whole-name match, so `test` is not confused with `mytest`), backs up `/etc/hosts` to `/etc/hosts.magentokit-<timestamp>.bak` and appends `127.0.0.1 <host>`. Else skips.
-4. *Apache vhost:* Writes `/etc/apache2/sites-available/<project>.conf` via `tee` (not `sudo echo >` which fails because `>` runs as user, not root). Content:
+4. *Site config* (Apache shown; for Nginx see [Web Server](#web-server-apache-or-nginx) — written after `create-project`, because it includes the project's `nginx.conf.sample`): Writes `/etc/apache2/sites-available/<project>.conf` via `tee` (not `sudo echo >` which fails because `>` runs as user, not root). Content:
    <VirtualHost *:80>
        ServerAdmin webmaster@localhost
        DocumentRoot /var/www/html/<project>/pub
@@ -467,7 +485,7 @@ Prints size. If fails (DB missing or wrong password), warns but continues.
 - Prints `[OK] Backup complete: <backupPath>`.
    - *If `--noBackup`:* Prints `[WARN] Backup SKIPPED (--noBackup) - files + DB will be lost forever!` In interactive, asks `Are you sure? Type YES to continue without backup`. If not `YES`, aborts. In `--defaults`, proceeds without extra prompt.
 3. *Delete — only after backup:*
-   - *Vhost:* If `keepVhost=false` and vhost file exists, `a2dissite <project>.conf`, `rm -f /etc/apache2/sites-available/<project>.conf`, `rm -f /etc/apache2/sites-enabled/<project>.conf`, `systemctl reload apache2`. Else skips.
+   - *Site config:* If `keepVhost=false`, disables and deletes the project's Apache **and/or** Nginx site (whichever exist) and reloads that server. The config is saved in the backup as `vhost.conf`, and `RESTORE.txt` records `Webserver: apache|nginx`.
    - *Hosts:* If `keepHosts=false`, removes only lines that are exactly `127.0.0.1 <host>` (the ones the installers add), after a timestamped backup of `/etc/hosts`. Other hosts such as `my<host>` are never touched; if the host also sits on a shared line, it warns instead of editing it.
    - *DB:* If `keepDb=false`, `mysql -u <dbUser> -p<dbPassword> -e "DROP DATABASE IF EXISTS <dbName>;"`. Else skips.
    - *Files:* If `keepFiles=false` and `<webRoot>` exists, `rm -rf <webRoot>`. Else skips.
@@ -505,6 +523,14 @@ Flag | Effect
 # Uninstall Magento2 fresh install
 ./install.sh --uninstall --defaults --platform=magento2 --projectDir=test
 ### Restore from backup
+
+`./restore.sh --backup=<folder or .zip/.tar.gz> [--projectDir=NAME] [--webServer=...]`
+
+- If the target folder or DB already exists, restore asks (interactive) or needs `--force` (`--defaults`). Either way the current files + DB are **backed up first** with `uninstall.sh` into `~/magento-backups` (or `--backupDir`); if that backup fails, nothing is replaced.
+- Site config: if the backup's `vhost.conf` is for the same server as this machine, it is reused (paths, host and PHP-FPM socket rewritten for the new project); otherwise a new site is written for this machine's server.
+- Exit code is 1 and the failures are listed if any step failed.
+
+Manual restore:
 # From RESTORE.txt — just copy-paste:
 sudo tar -xzf ~/magento-backups/my-project-20261214-101500/files.tar.gz -C /var/www/html/
 sudo mysql -u root -p -e 'CREATE DATABASE IF NOT EXISTS `my-project`;'
@@ -518,7 +544,7 @@ sudo cp ~/magento-backups/my-project-20261214-101500/env.php /var/www/html/my-pr
 ~/magento-backups/my-project-20261214-101500/
   files.tar.gz   <- all code + media + app/etc, WITHOUT var/cache, var/page_cache, generated, pub/static
   db.sql.gz      <- full DB dump, gzipped
-  vhost.conf     <- Apache vhost
+  vhost.conf     <- Apache or Nginx site config (RESTORE.txt says which)
   env.php        <- DB credentials + config
   RESTORE.txt    <- copy-paste restore commands
 ---
@@ -572,9 +598,9 @@ Problem | Fix
 `Branch main not found` | Script auto-falls back to `master`, or pass `--branch=your-branch`. Check `git ls-remote --heads <repoUrl>` to see available branches.
 `env.php not found` | Pass `--envFile=path/to/env.php` or `--envFile=skip` to use repo's `env.php`. Check `bk/env.php` exists next to script.
 `Permission denied / root-owned files` | Scripts run composer/magento as `www-data`, don't run them with `sudo ./install.sh`, run as normal user with sudo inside. If already root-owned, run `sudo chown -R www-data:www-data /var/www/html/<project>` + `sudo find ... -exec chmod g+w`.
-`Port 80 already in use` | Check `sudo apache2ctl -S`, disable conflicting vhost with `sudo a2dissite <name>` + `sudo systemctl reload apache2`.
+`Port 80 already in use` | Apache and Nginx both running? Keep one: `sudo systemctl disable --now nginx` (or `apache2`). Apache: `sudo apache2ctl -S`. Nginx: `sudo nginx -T \| grep server_name`.
 `Uninstall didn't delete DB` | You passed `--keepDb`, or DB credentials wrong — check backup `RESTORE.txt` and try `sudo mysql -u root -p -e "SHOW DATABASES;"`.
-`Vhost not working / 404` | Check `DocumentRoot`: Magento 2 = `.../pub`, OpenMage = `.../`. Check `sudo apache2ctl -S` shows your vhost. Check `/etc/hosts` has `127.0.0.1 <host>`.
+`Vhost not working / 404` | Apache: check `DocumentRoot` (Magento 2 = `.../pub`, OpenMage = `.../`) and `sudo apache2ctl -S`. Nginx: `sudo nginx -t`, check `/etc/nginx/sites-enabled/<project>.conf` exists and `php<ver>-fpm` is running (`systemctl status php8.3-fpm`); a 502 means PHP-FPM isn't reachable. Check `/etc/hosts` has `127.0.0.1 <host>`.
 `Static content missing / blank page` | Run `cd /var/www/html/<project> && ./run.sh` — does `setup:upgrade` + `di:compile` + `static-content:deploy` + `cache:flush`.
 `Git shows every file modified` | Run `git config core.fileMode false` in project. Scripts do this automatically for existing repo mode. Cause was `chmod 777` in old scripts.
 `Composer install slow / out of memory` | Scripts use `php -d xdebug.mode=off composer ...`. Increase PHP `memory_limit` to `2G` or `-1` in `php.ini`.

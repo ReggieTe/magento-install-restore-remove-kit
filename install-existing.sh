@@ -18,7 +18,7 @@ for arg in "$@"; do
     --defaults|--non-interactive|--yes|-y) NON_INTERACTIVE=true ;;
     --help|-h)
       echo "Usage: ./install-existing.sh [options]"
-      echo "  --projectDir=NAME --repoUrl=URL --branch=BRANCH --envFile=PATH --dbName=NAME --dbUser=USER --dbPassword=PASS --skipComposer --skipDbCreate --skipVhost"
+      echo "  --projectDir=NAME --repoUrl=URL --branch=BRANCH --envFile=PATH --dbName=NAME --dbUser=USER --dbPassword=PASS --skipComposer --skipDbCreate --skipVhost --webServer=apache|nginx|auto"
       exit 0 ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
     --skipComposer|--skipDbCreate|--skipVhost) OVERRIDES["${arg#--}"]="true" ;;
@@ -75,6 +75,8 @@ fi
 echo "=== Checking system requirements ==="
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 php_ext_loaded() { php -m | grep -qi "^$1$"; }
+choose_webserver "${OVERRIDES[webServer]:-auto}"
+if [ "$skipVhost" = false ]; then check_webserver_conflict; fi
 sudo apt-get update -y
 PHP_WANTED="8.3"
 # Keep the PHP already installed (the repo decides which version it needs); extension packages must match it
@@ -89,28 +91,12 @@ declare -A PHP_EXTS=(
 for ext in "${!PHP_EXTS[@]}"; do pkg="${PHP_EXTS[$ext]}"; if php_ext_loaded "$ext"; then echo "[SKIP] php-$ext already installed"; else echo "[INSTALL] php-$ext missing - installing $pkg..."; sudo apt-get install -y "$pkg"; fi; done
 if command_exists composer; then echo "[SKIP] composer: $(composer --version | head -1)";
 else sudo apt-get install -y curl; php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');"; php composer-setup.php --install-dir=/usr/local/bin --filename=composer; rm composer-setup.php; fi
-if command_exists apache2; then echo "[SKIP] apache2"; else sudo apt-get install -y apache2; fi
-sudo systemctl enable apache2; sudo systemctl start apache2 || true
+if [ "$skipVhost" = false ]; then webserver_setup "$PHP_WANTED"; fi
 if command_exists mysql; then echo "[SKIP] mysql"; else sudo apt-get install -y mysql-server; fi
 sudo systemctl enable mysql; sudo systemctl start mysql || true
 for tool in git unzip zip; do if command_exists $tool; then echo "[SKIP] $tool"; else sudo apt-get install -y $tool; fi; done
 if [ "$skipVhost" = false ]; then
   hosts_add "$host"
-  sudo tee "/etc/apache2/sites-available/$projectDir.conf" > /dev/null <<EOF
-<VirtualHost *:80>
-    ServerAdmin webmaster@localhost
-    DocumentRoot $webRoot/pub
-    ServerName $host
-    <Directory $webRoot>
-        Options FollowSymlinks
-        AllowOverride All
-        Require all granted
-    </Directory>
-    ErrorLog \${APACHE_LOG_DIR}/error.log
-    CustomLog \${APACHE_LOG_DIR}/access.log combined
-</VirtualHost>
-EOF
-  sudo a2ensite "$projectDir.conf"; sudo a2enmod rewrite; sudo systemctl reload apache2; echo "[OK] Apache vhost: $host"
 else echo "[SKIP] vhost/hosts setup"; fi
 if [ "$skipDbCreate" = false ]; then mysql_login "$dbUser" "$dbPassword" "$dbHost"; db_sql -e "CREATE DATABASE IF NOT EXISTS \`$dbName\`"; echo "[OK] Database $dbName ready (NOT dropped - existing data kept)"; else echo "[SKIP] DB create"; fi
 # --- Git: network access as the current user; checkout owned by www-data ---
@@ -183,6 +169,9 @@ sudo find var generated vendor pub/static pub/media app/etc -type f -exec chmod 
 sudo find var generated vendor pub/static pub/media app/etc -type d -exec chmod g+ws {} + 2>/dev/null || true
 sudo chmod u+x bin/magento 2>/dev/null || true
 if [ "$skipComposer" = false ]; then echo "[INFO] Running composer install (this takes a while)..."; COMPOSER_BIN="$(command -v composer)"; sudo -u www-data env COMPOSER_HOME="$COMPOSER_HOME_DIR" COMPOSER_CACHE_DIR="$COMPOSER_HOME_DIR/cache" php -d xdebug.mode=off "$COMPOSER_BIN" install --no-interaction --optimize-autoloader; else echo "[SKIP] composer install"; fi
+# Site config after clone + composer: Magento 2 vs OpenMage is decided from the files, and
+# the Nginx Magento 2 site needs nginx.conf.sample (from the repo, or from vendor/magento/magento2-base)
+if [ "$skipVhost" = false ]; then site_write "$(site_kind "$webRoot")" "$projectDir" "$host" "$webRoot" "$PHP_WANTED"; fi
 echo "[INFO] Running ./run.sh (setup:upgrade + di:compile + static deploy)..."; bash ./run.sh   # run.sh calls "sudo -u www-data" itself - running it AS www-data fails (www-data has no sudo)
 sudo -u www-data php bin/magento deploy:mode:set developer 2>/dev/null || true
 sudo -u www-data php bin/magento cache:clean; sudo -u www-data php bin/magento cache:flush
