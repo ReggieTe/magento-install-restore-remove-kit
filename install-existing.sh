@@ -19,7 +19,11 @@ for arg in "$@"; do
     --help|-h)
       echo "Usage: ./install-existing.sh [options]"
       echo "  --projectDir=NAME --repoUrl=URL --branch=BRANCH --envFile=PATH --dbName=NAME --dbUser=USER --dbPassword=PASS --skipComposer --skipDbCreate --skipVhost --webServer=apache|nginx|auto"
+      echo "  --production   Redis + RabbitMQ (written to env.php with setup:config:set), production mode, cron,"
+      echo "                 indexers on schedule, PHP OPcache settings, pre-production check (Magento 2 repos only)"
+      echo "  --cacheServer=redis|valkey|none --rabbitmq=true|false and the --redis*/--amqp* flags: see ./install-magento2.sh --help"
       exit 0 ;;
+    --production) OVERRIDES[production]="true" ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
     --skipComposer|--skipDbCreate|--skipVhost) OVERRIDES["${arg#--}"]="true" ;;
     *) echo "Unknown arg: $arg"; exit 1 ;;
@@ -62,8 +66,10 @@ get_val "envFile" "bk/env.php" "Path to env.php to copy (relative to script dir,
 get_yn "skipComposer" "n" "Skip composer install?"
 get_yn "skipDbCreate" "n" "Skip DB create?"
 get_yn "skipVhost" "n" "Skip vhost/hosts setup?"
+get_yn "production" "n" "Production install? (Redis, RabbitMQ, production mode, cron)"
+services_read_options
 webRoot=/var/www/html/$projectDir
-echo ""; echo "=========================================="; echo "Project : $projectDir -> $webRoot"; echo "Repo    : $repoUrl (branch: $branch)"; echo "Host    : $host -> $baseUrl"; echo "DB      : $dbName @ $dbHost"; echo "EnvFile : $envFile"; echo "=========================================="
+echo ""; echo "=========================================="; echo "Project : $projectDir -> $webRoot"; echo "Repo    : $repoUrl (branch: $branch)"; echo "Host    : $host -> $baseUrl"; echo "DB      : $dbName @ $dbHost"; echo "EnvFile : $envFile"; echo "Production: $production"; services_summary; echo "=========================================="
 if [ "$NON_INTERACTIVE" = false ]; then read -p "Proceed? (y/n) [y]: " confirm; confirm=${confirm:-y}; [[ "$confirm" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 0; }; fi
 # --- Existing folder that is NOT a git checkout: never delete silently (no backup would be made) ---
 if [ -d "$webRoot" ] && [ ! -d "$webRoot/.git" ] && [ "$NON_INTERACTIVE" = true ]; then
@@ -95,6 +101,7 @@ if [ "$skipVhost" = false ]; then webserver_setup "$PHP_WANTED"; fi
 if command_exists mysql; then echo "[SKIP] mysql"; else sudo apt-get install -y mysql-server; fi
 sudo systemctl enable mysql; sudo systemctl start mysql || true
 for tool in git unzip zip; do if command_exists $tool; then echo "[SKIP] $tool"; else sudo apt-get install -y $tool; fi; done
+services_setup
 if [ "$skipVhost" = false ]; then
   hosts_add "$host"
 else echo "[SKIP] vhost/hosts setup"; fi
@@ -139,17 +146,7 @@ if [ -f "$SCRIPT_DIR/run.sh" ]; then sudo cp "$SCRIPT_DIR/run.sh" "$webRoot/run.
 elif [ -f ./run.sh ]; then echo "[SKIP] run.sh already in project";
 else
   echo "[CREATE] run.sh not found - creating default"
-  sudo tee run.sh > /dev/null <<'EOS'
-#!/bin/bash
-set -e
-cd "$(dirname "$0")"
-sudo -u www-data php bin/magento setup:upgrade
-sudo -u www-data php bin/magento setup:di:compile
-sudo -u www-data php bin/magento setup:static-content:deploy -f en_US en_GB
-sudo -u www-data php bin/magento cache:clean
-sudo -u www-data php bin/magento cache:flush
-for d in var pub generated; do if [ -d "$d" ]; then sudo chmod -R g+w "$d"; fi; done
-EOS
+  if [ "$production" = true ]; then write_run_sh "$webRoot" production; else write_run_sh "$webRoot" developer; fi
 fi
 sudo chmod +x run.sh; sudo chown www-data:www-data run.sh
 if [ -n "$envFile" ] && [ "$envFile" != "skip" ] && [ "$envFile" != "none" ]; then
@@ -172,7 +169,24 @@ if [ "$skipComposer" = false ]; then echo "[INFO] Running composer install (this
 # Site config after clone + composer: Magento 2 vs OpenMage is decided from the files, and
 # the Nginx Magento 2 site needs nginx.conf.sample (from the repo, or from vendor/magento/magento2-base)
 if [ "$skipVhost" = false ]; then site_write "$(site_kind "$webRoot")" "$projectDir" "$host" "$webRoot" "$PHP_WANTED"; fi
-echo "[INFO] Running ./run.sh (setup:upgrade + di:compile + static deploy)..."; bash ./run.sh   # run.sh calls "sudo -u www-data" itself - running it AS www-data fails (www-data has no sudo)
-sudo -u www-data php bin/magento deploy:mode:set developer 2>/dev/null || true
-sudo -u www-data php bin/magento cache:clean; sudo -u www-data php bin/magento cache:flush
+# Redis / RabbitMQ go into env.php before setup:upgrade, which then creates the RabbitMQ queues
+if [ "$cacheServer" != none ] || [ "$rabbitmq" = true ]; then
+  if [ ! -f bin/magento ]; then echo "[WARN] Not a Magento 2 project - Redis/RabbitMQ settings skipped (configure app/etc/local.xml by hand for OpenMage)";
+  elif [ ! -f app/etc/env.php ]; then echo "[WARN] No app/etc/env.php - Redis/RabbitMQ not configured. After creating it: ./services.sh --projectDir=$projectDir";
+  else magento_services_args; sudo -u www-data php bin/magento setup:config:set --no-interaction "${SVC_ARGS[@]}"; echo "[OK] Redis/RabbitMQ settings written to app/etc/env.php"; fi
+fi
+if [ "$production" = true ] && [ -f bin/magento ]; then
+  sudo -u www-data php bin/magento setup:upgrade
+  php_production_ini "$PHP_WANTED"
+  magento_go_production "$webRoot"
+else
+  echo "[INFO] Running ./run.sh (setup:upgrade + di:compile + static deploy)..."; bash ./run.sh   # run.sh calls "sudo -u www-data" itself - running it AS www-data fails (www-data has no sudo)
+  sudo -u www-data php bin/magento deploy:mode:set developer 2>/dev/null || true
+  sudo -u www-data php bin/magento cache:clean; sudo -u www-data php bin/magento cache:flush
+fi
 echo ""; echo "=========================================="; echo "DONE - EXISTING REPO!"; echo "Store: $baseUrl"; echo "Admin: ${baseUrl}admin"; echo "Rebuild: cd $webRoot && ./run.sh"; echo "Update:  cd $webRoot && git pull && composer install && ./run.sh"; echo "=========================================="
+if [ "$production" = true ] && [ -f bin/magento ]; then
+  if [ "$rabbitmq" = true ] && [ -z "${OVERRIDES[amqpPassword]}" ]; then echo "[INFO] RabbitMQ password for $amqpUser was generated - it is in $webRoot/app/etc/env.php"; fi
+  echo ""; echo "=== Pre-production check ==="
+  "$SCRIPT_DIR/preprod-check.sh" --projectDir="$projectDir" || echo "[WARN] Fix the FAIL items above before going live (re-check: ./preprod-check.sh --projectDir=$projectDir)"
+fi

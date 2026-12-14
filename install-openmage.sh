@@ -16,6 +16,7 @@ for arg in "$@"; do
     --defaults|--non-interactive|--yes|-y) NON_INTERACTIVE=true ;;
     --help|-h) echo "Usage: ./install-openmage.sh [--defaults] [--projectDir=NAME] [--host=HOST] [--dbName=NAME] [--dbUser=USER] [--dbPassword=PASS] [--adminUser=USER] [--adminPassword=PASS] [--sampledata=true|false] [--webServer=apache|nginx|auto]"; exit 0 ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
+    --production) echo "[WARN] --production (Redis, RabbitMQ, production mode) is for Magento 2 only - OpenMage installs as usual" ;;
     *) echo "Unknown arg: $arg"; exit 1 ;;
   esac
 done

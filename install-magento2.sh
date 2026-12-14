@@ -22,7 +22,19 @@ for arg in "$@"; do
       echo "  --language=CODE --currency=CODE --timezone=TZ --useRewrites=1|0 --local=true|false --sampledata=true|false --startOpenSearch=true|false"
       echo "  --searchHost=HOST --searchPort=PORT   (OpenSearch, default localhost:9200)"
       echo "  --webServer=apache|nginx|auto         (auto = the one running/installed, else apache)"
+      echo "  --adminPath=NAME                      admin URL path (default admin; production: admin_<random>)"
+      echo ""
+      echo "Production (see README 'Production installs'):"
+      echo "  --production                          Redis + RabbitMQ, production mode, cron, indexers on schedule,"
+      echo "                                        2FA on, no sample data, PHP OPcache settings, pre-production check"
+      echo "  --cacheServer=redis|valkey|none       cache + full-page cache + sessions (default: redis with --production, else none)"
+      echo "  --redisHost=HOST --redisPort=PORT --redisPassword=PASS   (default 127.0.0.1:6379, no password)"
+      echo "  --redisCacheDb=N --redisPageDb=N --redisSessionDb=N      (default 0 / 1 / 2 - give each project its own)"
+      echo "  --rabbitmq=true|false                 message queues on RabbitMQ (default: true with --production)"
+      echo "  --amqpHost=HOST --amqpPort=PORT --amqpVhost=NAME --amqpUser=USER --amqpPassword=PASS"
+      echo "                                        (default localhost:5672, vhost + user = projectDir, random password)"
       exit 0 ;;
+    --production) OVERRIDES[production]="true" ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
     *) echo "Unknown arg: $arg (use --help)"; exit 1 ;;
   esac
@@ -72,14 +84,21 @@ get_val "currency" "USD" "Currency"
 get_val "timezone" "America/Chicago" "Timezone"
 get_val "useRewrites" "1" "Use Rewrites (1=yes, 0=no)"
 if [ "$NON_INTERACTIVE" = false ]; then echo ""; echo "--- Options ---"; fi
-get_yn "local" "y" "Local dev mode? (disables 2FA)"
-get_yn "sampledata" "y" "Install sample data?"
+get_yn "production" "n" "Production install? (Redis, RabbitMQ, production mode, cron, 2FA on)"
+if [ "$production" = true ]; then devDefault=n; adminPathDefault="admin_$(random_secret | cut -c1-6)"; else devDefault=y; adminPathDefault=admin; fi
+get_yn "local" "$devDefault" "Local dev mode? (disables 2FA)"
+get_yn "sampledata" "$devDefault" "Install sample data?"
+if [ "$production" = true ] && [ "$local" = true ]; then echo "[WARN] --local=true disables 2FA - not what you want in production"; fi
+get_val "adminPath" "$adminPathDefault" "Admin URL path"
+[[ "$adminPath" =~ ^[A-Za-z0-9_]+$ ]] || { echo "[ERROR] --adminPath may only contain letters, digits and '_'"; exit 1; }
+services_read_options
 get_yn "startOpenSearch" "y" "Start OpenSearch automatically?"
 searchHost="${OVERRIDES[searchHost]:-localhost}"; searchPort="${OVERRIDES[searchPort]:-9200}"
 echo ""; echo "=========================================="; echo "  CONFIRM INSTALL"; echo "=========================================="
 echo "Project Dir : $projectDir"; echo "Host        : $host"; echo "URL         : $baseUrl"; echo "Web server  : ${OVERRIDES[webServer]:-auto}"
 echo "DB          : $dbName @ $dbHost (user: $dbUser)"; echo "Admin       : $adminUser / $adminEmail"
 echo "Language    : $language | Currency: $currency | Timezone: $timezone"; echo "Local       : $local | Sample Data: $sampledata"
+echo "Production  : $production | Admin path: /$adminPath"; services_summary
 echo "=========================================="
 if [ "$NON_INTERACTIVE" = false ]; then read -p "Proceed? (y/n) [y]: " confirm; confirm=${confirm:-y}; if [[ ! "$confirm" =~ ^[Yy]$ ]]; then echo "Aborted."; exit 0; fi; else echo "[AUTO] Proceeding without confirmation (--defaults)"; fi
 echo ""
@@ -147,6 +166,7 @@ sudo systemctl enable mysql; sudo systemctl start mysql || true
 for tool in git unzip zip; do
   if command_exists $tool; then echo "[SKIP] $tool already installed"; else echo "[INSTALL] $tool missing - installing..."; sudo apt-get install -y $tool; fi
 done
+services_setup
 echo "=== All checks done, continuing to Magento install ==="; echo ""
 hosts_add "$host"
 mysql_login "$dbUser" "$dbPassword" "$dbHost"
@@ -158,9 +178,6 @@ if [ -f "$SCRIPT_DIR/auth.json" ]; then sudo install -o www-data -g www-data -m 
 COMPOSER_BIN="$(command -v composer)"
 sudo -u www-data env COMPOSER_HOME="$COMPOSER_HOME_DIR" COMPOSER_CACHE_DIR="$COMPOSER_HOME_DIR/cache" php -d xdebug.mode=off "$COMPOSER_BIN" create-project --no-interaction --repository-url=https://repo.magento.com/ magento/project-community-edition=2.4.7-p3 "$webRoot"
 cd "$webRoot"
-# bin/magento sampledata:deploy runs its own composer and reads ./auth.json from the project root
-if [ -f "$SCRIPT_DIR/auth.json" ]; then sudo install -o www-data -g www-data -m 600 "$SCRIPT_DIR/auth.json" ./auth.json; echo "[OK] Copied auth.json into project";
-else sudo cp "$COMPOSER_HOME_DIR/auth.json" ./auth.json && sudo chown www-data:www-data ./auth.json && sudo chmod 600 ./auth.json; fi
 # Site config is written now: the Nginx site includes $webRoot/nginx.conf.sample, which create-project just made
 site_write m2 "$projectDir" "$host" "$webRoot" "$PHP_WANTED"
 sudo find var generated vendor pub/static pub/media app/etc -type f -exec chmod g+w {} + 2>/dev/null || true
@@ -172,32 +189,38 @@ if ! search_up; then
   search_up || { echo "[ERROR] OpenSearch did not come up on $searchHost:$searchPort - check: sudo systemctl status opensearch"; exit 1; }
 fi
 echo "[OK] OpenSearch up on $searchHost:$searchPort"
+magento_services_args
 sudo -u www-data php bin/magento setup:install \
   --base-url="$baseUrl" --db-host="$dbHost" --db-name="$dbName" --db-user="$dbUser" --db-password="$dbPassword" \
   --admin-firstname="$adminFirstname" --admin-lastname="$adminLastname" --admin-email="$adminEmail" \
   --admin-user="$adminUser" --admin-password="$adminPassword" \
   --language="$language" --currency="$currency" --timezone="$timezone" --use-rewrites="$useRewrites" \
-  --search-engine=opensearch --opensearch-host="$searchHost" --opensearch-port="$searchPort"
+  --search-engine=opensearch --opensearch-host="$searchHost" --opensearch-port="$searchPort" \
+  --backend-frontname="$adminPath" "${SVC_ARGS[@]}"
 if [ "$local" = true ]; then echo "[INFO] Local mode - disabling 2FA"; sudo -u www-data php bin/magento module:disable Magento_AdminAdobeImsTwoFactorAuth Magento_TwoFactorAuth; fi
-if [ "$sampledata" = true ]; then echo "[INFO] Deploying sample data..."; sudo -u www-data php bin/magento sampledata:deploy; sudo -u www-data php bin/magento setup:upgrade; fi
-sudo tee run.sh > /dev/null <<'EOS'
-#!/bin/bash
-set -e
-cd "$(dirname "$0")"
-sudo -u www-data php bin/magento setup:upgrade
-sudo -u www-data php bin/magento setup:di:compile
-sudo -u www-data php bin/magento setup:static-content:deploy -f en_US en_GB
-sudo -u www-data php bin/magento cache:clean
-sudo -u www-data php bin/magento cache:flush
-for d in var pub generated; do if [ -d "$d" ]; then sudo chmod -R g+w "$d"; fi; done
-EOS
-sudo chmod +x run.sh; sudo chown www-data:www-data run.sh
-sudo -u www-data php bin/magento deploy:mode:set developer
-sudo -u www-data php bin/magento setup:upgrade
-sudo -u www-data php bin/magento setup:di:compile
-sudo -u www-data php bin/magento setup:static-content:deploy -f en_US en_GB
-sudo -u www-data php bin/magento cache:clean
-sudo -u www-data php bin/magento cache:flush
+if [ "$sampledata" = true ]; then
+  echo "[INFO] Deploying sample data..."
+  # sampledata:deploy runs its own composer and reads ./auth.json from the project root: copy it in only for that
+  sudo install -o www-data -g www-data -m 600 "$COMPOSER_HOME_DIR/auth.json" ./auth.json
+  sudo -u www-data php bin/magento sampledata:deploy || { sudo rm -f ./auth.json; echo "[ERROR] sampledata:deploy failed"; exit 1; }
+  sudo rm -f ./auth.json
+  sudo -u www-data php bin/magento setup:upgrade
+fi
+langs="en_US en_GB"; case " $langs " in *" $language "*) ;; *) langs="$langs $language" ;; esac
+if [ "$production" = true ]; then
+  php_production_ini "$PHP_WANTED"
+  write_run_sh "$webRoot" production "$langs"
+  magento_go_production "$webRoot"
+else
+  write_run_sh "$webRoot" developer "$langs"
+  sudo -u www-data php bin/magento deploy:mode:set developer
+  bash ./run.sh
+fi
 sudo find var generated vendor pub/static pub/media app/etc -type f -exec chmod g+w {} + 2>/dev/null || true
 sudo find var generated vendor pub/static pub/media app/etc -type d -exec chmod g+ws {} + 2>/dev/null || true
-echo ""; echo "=========================================="; echo "DONE!"; echo "Store: $baseUrl"; echo "Admin: ${baseUrl}admin - User: $adminUser (password as entered)"; echo "To rebuild later: cd $webRoot && ./run.sh"; echo "=========================================="
+echo ""; echo "=========================================="; echo "DONE!"; echo "Store: $baseUrl"; echo "Admin: ${baseUrl}$adminPath - User: $adminUser (password as entered)"; echo "To rebuild later: cd $webRoot && ./run.sh"; echo "=========================================="
+if [ "$production" = true ]; then
+  if [ "$rabbitmq" = true ] && [ -z "${OVERRIDES[amqpPassword]}" ]; then echo "[INFO] RabbitMQ password for $amqpUser was generated - it is in $webRoot/app/etc/env.php"; fi
+  echo ""; echo "=== Pre-production check ==="
+  "$SCRIPT_DIR/preprod-check.sh" --projectDir="$projectDir" || echo "[WARN] Fix the FAIL items above before going live (re-check: ./preprod-check.sh --projectDir=$projectDir)"
+fi

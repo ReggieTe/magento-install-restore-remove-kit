@@ -100,6 +100,21 @@ ask_webserver() {
     "apache" "Apache (mod_php)" \
     "nginx" "Nginx (PHP-FPM)") || return 1
 }
+# ask_services -> SVC_UI_ARGS (--cacheServer / --rabbitmq / Redis DB numbers)
+ask_services() {
+  local cs dbs
+  cs=$(menu "Cache + sessions" "Server for cache, full-page cache and sessions:" \
+    "redis" "Redis (apt redis-server)" \
+    "valkey" "Valkey (Redis fork; apt valkey-server on Debian 13+/Ubuntu 24.10+)" \
+    "none" "None (files + DB)") || return 1
+  SVC_UI_ARGS=(--cacheServer="$cs")
+  if [ "$cs" != none ]; then
+    dbs=$(inputbox "Redis DB numbers" "Cache, page cache and session DB numbers (each project needs its own three):" "0 1 2") || return 1
+    read -r d1 d2 d3 <<< "$dbs"
+    SVC_UI_ARGS+=(--redisCacheDb="${d1:-0}" --redisPageDb="${d2:-1}" --redisSessionDb="${d3:-2}")
+  fi
+  if yesno "Queues" "Use RabbitMQ for message queues?\n(vhost + user named after the project, random password)"; then SVC_UI_ARGS+=(--rabbitmq=true); else SVC_UI_ARGS+=(--rabbitmq=false); fi
+}
 ask_install_settings() {
   local platform="$1"
   if [ "$platform" = "both" ]; then
@@ -118,10 +133,20 @@ ask_install_settings() {
   DB_PASSWORD=$(passwordbox "Database" "DB Password:" "Magento_2") || return 1
   ADMIN_USER=$(inputbox "Admin" "Admin username:" "admin") || return 1
   ADMIN_PASS=$(passwordbox "Admin" "Admin password:" "admin123") || return 1
-  if yesno "Options" "Install sample data?"; then SAMPLE="true"; else SAMPLE="false"; fi
-  if yesno "Options" "Local dev mode? (disables 2FA, Magento 2 only)"; then LOCAL="true"; else LOCAL="false"; fi
+  PRODUCTION=false; PROD_ARGS=()
+  if [ "$platform" = magento2 ] || [ "$platform" = existing ]; then
+    if yesno "Production" "Production install?\n\nRedis/Valkey for cache + sessions, RabbitMQ for queues, production mode, cron, indexers on schedule, 2FA on, no sample data, then a pre-production check."; then PRODUCTION=true; fi
+  fi
+  if [ "$PRODUCTION" = true ]; then
+    SAMPLE="false"; LOCAL="false"
+    ask_services || return 1
+    PROD_ARGS=(--production "${SVC_UI_ARGS[@]}")
+  else
+    if yesno "Options" "Install sample data?"; then SAMPLE="true"; else SAMPLE="false"; fi
+    if yesno "Options" "Local dev mode? (disables 2FA, Magento 2 only)"; then LOCAL="true"; else LOCAL="false"; fi
+  fi
   ask_webserver || return 1
-  local summary="Web server: $WEB_SERVER\nPlatform: $platform\nProject: $PROJECT_DIR\nHost: $PROJECT_DIR.magento.com.local\nDB: $PROJECT_DIR\nAdmin: $ADMIN_USER\nSample data: $SAMPLE\nLocal: $LOCAL"
+  local summary="Web server: $WEB_SERVER\nPlatform: $platform\nProject: $PROJECT_DIR\nHost: $PROJECT_DIR.magento.com.local\nDB: $PROJECT_DIR\nAdmin: $ADMIN_USER\nSample data: $SAMPLE\nLocal: $LOCAL\nProduction: $PRODUCTION ${PROD_ARGS[*]:1}"
   [ "$platform" = "both" ] && summary="$summary\nOpenMage project: $OM_PROJECT"
   [ "$platform" = "existing" ] && summary="$summary\nRepo: $REPO_URL\nBranch: $BRANCH\nEnv: $ENV_FILE"
   if ! yesno "Confirm Install" "$summary\n\nProceed?"; then return 1; fi
@@ -157,6 +182,8 @@ while true; do
     "uninstall" "Uninstall (auto-backup first)" \
     "reinstall" "Reinstall (backup + uninstall + install)" \
     "restore" "Restore Backup (same or different machine)" \
+    "services" "Add Redis/RabbitMQ / go production (existing M2 project)" \
+    "preprod" "Pre-production check (read-only)" \
     "quit" "Quit") || break
   case "$ACTION" in
     install-magento2|install-openmage|install-existing|install-both)
@@ -165,7 +192,7 @@ while true; do
       [ "$ACTION" = "install-existing" ] && PLATFORM="existing"
       [ "$ACTION" = "install-both" ] && PLATFORM="both"
       if ask_install_settings "$PLATFORM"; then
-        ARGS=(--defaults --platform="$PLATFORM" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL" --webServer="$WEB_SERVER")
+        ARGS=(--defaults --platform="$PLATFORM" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL" --webServer="$WEB_SERVER" "${PROD_ARGS[@]}")
         if [ "$PLATFORM" = "both" ]; then ARGS+=(--m2Project="$PROJECT_DIR" --omProject="$OM_PROJECT"); else ARGS+=(--projectDir="$PROJECT_DIR"); fi
         [ "$PLATFORM" = "existing" ] && ARGS+=(--repoUrl="$REPO_URL" --branch="$BRANCH" --envFile="$ENV_FILE")
         LOG="/tmp/magento-install-$PROJECT_DIR.log"
@@ -182,7 +209,7 @@ while true; do
       if ask_install_settings "existing"; then
         KEEP=(); if yesno "Reinstall" "Keep DB on reinstall?"; then KEEP=(--keepDb); fi
         LOG="/tmp/magento-reinstall-$PROJECT_DIR.log"
-        ARGS=(--reinstall --defaults --platform=existing --projectDir="$PROJECT_DIR" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL" --repoUrl="$REPO_URL" --branch="$BRANCH" --envFile="$ENV_FILE" --webServer="$WEB_SERVER" "${KEEP[@]}")
+        ARGS=(--reinstall --defaults --platform=existing --projectDir="$PROJECT_DIR" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL" --repoUrl="$REPO_URL" --branch="$BRANCH" --envFile="$ENV_FILE" --webServer="$WEB_SERVER" "${PROD_ARGS[@]}" "${KEEP[@]}")
         if run_with_gauge "Reinstalling $PROJECT_DIR" "$LOG" ./install.sh "${ARGS[@]}"; then msgbox "Success" "Reinstall DONE: $PROJECT_DIR\nLog: $LOG"; fi
       fi
       ;;
@@ -191,6 +218,22 @@ while true; do
         LOG="/tmp/magento-restore-$PROJECT_DIR.log"
         if run_with_gauge "Restoring $PROJECT_DIR" "$LOG" ./restore.sh --defaults --backup="$BACKUP_PATH" --projectDir="$PROJECT_DIR" --dbPassword="$DB_PASSWORD" --webServer="$WEB_SERVER" --force; then msgbox "Success" "Restore DONE: $PROJECT_DIR\n\nStore: http://$PROJECT_DIR.magento.com.local/\nLog: $LOG"; fi
       fi
+      ;;
+    services)
+      PROJECT_DIR=$(inputbox "Redis / RabbitMQ" "Magento 2 project directory:" "my-project") || continue
+      [ -n "$PROJECT_DIR" ] || continue
+      ask_services || continue
+      SVC_PROD=(); if yesno "Production" "Also switch $PROJECT_DIR to production?\n(production mode, cron, indexers on schedule, PHP OPcache settings - the store is in maintenance mode while it compiles)"; then SVC_PROD=(--production); fi
+      yesno "Confirm" "Project: $PROJECT_DIR\nOptions: ${SVC_UI_ARGS[*]} ${SVC_PROD[*]}\n\nProceed?" || continue
+      LOG="/tmp/magento-services-$PROJECT_DIR.log"
+      if run_with_gauge "Services for $PROJECT_DIR" "$LOG" ./services.sh --defaults --projectDir="$PROJECT_DIR" "${SVC_UI_ARGS[@]}" "${SVC_PROD[@]}"; then msgbox "Success" "Done: $PROJECT_DIR\nNext: Pre-production check\nLog: $LOG"; fi
+      ;;
+    preprod)
+      PROJECT_DIR=$(inputbox "Pre-production check" "Magento 2 project directory:" "my-project") || continue
+      [ -n "$PROJECT_DIR" ] || continue
+      LOG="/tmp/magento-preprod-$PROJECT_DIR.log"
+      if run_with_gauge "Checking $PROJECT_DIR" "$LOG" ./preprod-check.sh --projectDir="$PROJECT_DIR"; then R="READY (no FAIL)"; else R="NOT READY - see the FAIL lines"; fi
+      msgbox "Pre-production check: $R" "$(grep -E '\[(FAIL|WARN)\]' "$LOG" | head -30)\n\nFull report: $LOG"
       ;;
     quit|*) break ;;
   esac

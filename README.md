@@ -11,9 +11,11 @@ One set of scripts to install, uninstall, back up, restore and reinstall Magento
 | Restore | `restore.sh` | Restores a backup on the same or another machine (backs up whatever it replaces first) |
 | Reinstall | `reinstall.sh` | `uninstall.sh` (with backup), then `install.sh` |
 | Site config | `site.sh` | Rewrites one project's Apache/Nginx site, e.g. to give it its own PHP version (Nginx) |
+| Services | `services.sh` | Adds Redis/Valkey + RabbitMQ to an installed Magento 2 project, optionally switches it to production |
+| Go-live check | `preprod-check.sh` | Read-only pre-production checklist: PASS / WARN / FAIL per check, exit code for CI |
 | Launcher | `install.sh` | Asks which mode, then calls the right script. No install/uninstall logic of its own |
 
-Every script supports `--defaults` (non-interactive: use defaults, auto-confirm) and `--help`. Choose the web server with `--webServer=apache|nginx|auto`.
+Every script supports `--defaults` (non-interactive: use defaults, auto-confirm) and `--help`. Choose the web server with `--webServer=apache|nginx|auto`. For a live store add `--production` (Redis, RabbitMQ, production mode, cron, then a pre-production check), see [Mode 8](#mode-8-production).
 
 > **Security note:** never commit `auth.json` or `bk/env.php` to Git. They contain private keys and DB passwords. Both are in `.gitignore`.
 
@@ -33,10 +35,12 @@ Every script supports `--defaults` (non-interactive: use defaults, auto-confirm)
 10. [Mode 5: Uninstall](#mode-5-uninstall)
 11. [Mode 6: Restore](#mode-6-restore)
 12. [Mode 7: Reinstall](#mode-7-reinstall)
-13. [After Install](#after-install)
-14. [Troubleshooting](#troubleshooting)
-15. [File Structure](#file-structure)
-16. [Scripts](#scripts)
+13. [Mode 8: Production](#mode-8-production)
+14. [Mode 9: Pre-production Check](#mode-9-pre-production-check)
+15. [After Install](#after-install)
+16. [Troubleshooting](#troubleshooting)
+17. [File Structure](#file-structure)
+18. [Scripts](#scripts)
 
 The mode numbers match the launcher menu (`./install.sh` with no flags).
 
@@ -59,6 +63,8 @@ chmod +x *.sh
 ./restore.sh --help
 ./reinstall.sh --help
 ./site.sh --help
+./services.sh --help
+./preprod-check.sh --help
 ```
 
 Run the scripts as a normal user with `sudo` rights, not with `sudo ./install.sh`: they call `sudo` themselves and run Composer and `bin/magento` as `www-data`.
@@ -117,6 +123,8 @@ Both run the same scripts as the command line, one job at a time, and show the l
 | `restore.sh` | Restore a backup (same or another machine) | — | — | — | — |
 | `reinstall.sh` | Uninstall + install | — | — | — | Calls `uninstall.sh` + `install.sh` |
 | `site.sh` | Rewrite one project's site config / per-site PHP (Nginx) | chosen per site | — | — | — |
+| `services.sh` | Redis/Valkey + RabbitMQ (+ production) for an installed Magento 2 project | installed | — | — | `setup:config:set` + `setup:upgrade` |
+| `preprod-check.sh` | Read-only go-live checklist for a Magento 2 project | — | — | — | — |
 | `ui.sh` | Terminal menu (whiptail / dialog) | — | — | — | Calls the scripts above |
 | `install-web.sh` + `web-ui.py` | Browser UI on `127.0.0.1:8000` (token required) | — | — | — | Calls the scripts above |
 | `common.sh` | Shared helpers, sourced by the scripts | — | — | — | — |
@@ -156,6 +164,14 @@ These flags work on the install scripts. Uninstall and restore have their own fl
 | `--skipComposer` | `--skipComposer` | Existing repo only: skip `composer install` |
 | `--skipDbCreate` | `--skipDbCreate` | Existing repo only: skip creating the DB |
 | `--skipVhost` | `--skipVhost` | Existing repo only: skip web server, site config and hosts entry |
+| `--adminPath=NAME` | `--adminPath=backoffice` | Admin URL path (Magento 2 fresh). Default `admin`; with `--production` `admin_<random>` |
+| `--production` | `--production` | Magento 2 / existing repo: production setup, see [Mode 8](#mode-8-production) |
+| `--cacheServer=NAME` | `--cacheServer=valkey` | `redis`, `valkey` or `none` for cache, full-page cache and sessions. Default `redis` with `--production`, else `none` |
+| `--redisHost=HOST` / `--redisPort=PORT` / `--redisPassword=PASS` | `--redisPort=6379` | Redis/Valkey server. Default `127.0.0.1:6379`, no password |
+| `--redisCacheDb=N` / `--redisPageDb=N` / `--redisSessionDb=N` | `--redisCacheDb=3` | Redis DB numbers, default `0` / `1` / `2`. Give each project on one server its own three |
+| `--rabbitmq=true/false` | `--rabbitmq=true` | Message queues on RabbitMQ. Default `true` with `--production`, else `false` (MySQL queue) |
+| `--amqpHost=HOST` / `--amqpPort=PORT` | `--amqpHost=localhost` | RabbitMQ server. Default `localhost:5672` (installed locally) |
+| `--amqpVhost=NAME` / `--amqpUser=USER` / `--amqpPassword=PASS` | `--amqpUser=shop` | RabbitMQ vhost and user. Default: both named after the project, random password |
 | `--platform=NAME` | `--platform=magento2` | Launcher only: `magento2`, `openmage`, `existing` or `both` |
 | `--m2Project=NAME` | `--m2Project=shop-m2` | Launcher with `--platform=both` only: Magento 2 project name |
 | `--omProject=NAME` | `--omProject=shop-om` | Launcher with `--platform=both` only: OpenMage project name |
@@ -218,6 +234,8 @@ You want a brand new Magento 2 store from scratch, with no existing code: modern
 | Start OpenSearch | `true` |
 | OpenSearch | `localhost:9200` |
 | PHP | installed 8.2 / 8.3, else `8.3` |
+| Admin path | `admin` (`admin_<random>` with `--production`) |
+| Production | `false`. With `--production`: local mode, sample data `false`; Redis + RabbitMQ on, see [Mode 8](#mode-8-production) |
 
 ### Usage
 
@@ -259,6 +277,7 @@ You want a brand new Magento 2 store from scratch, with no existing code: modern
    - **Web server:** Apache + `libapache2-mod-php<ver>`, or Nginx + `php<ver>-fpm`, see [Web Server](#web-server-apache-or-nginx).
    - **MySQL:** `mysql-server` if missing, then `enable` + `start`.
    - **Other tools:** `git`, `unzip`, `zip`.
+   - **Redis/Valkey and RabbitMQ**, if chosen (see [Mode 8](#mode-8-production)).
 4. **Hosts:** if the exact host name is not in `/etc/hosts` yet (whole-name match, so `test` is not confused with `mytest`), backs up `/etc/hosts` to `/etc/hosts.magentokit-<timestamp>.bak` and appends `127.0.0.1 <host>`.
 5. **Database:** `CREATE DATABASE IF NOT EXISTS` with the name backticked, so names like `my-project` work. An existing DB is not dropped. The password goes to MySQL through a temporary option file, not the command line.
 6. **Create project:** as `www-data`, with its own Composer home holding `auth.json`:
@@ -270,7 +289,7 @@ You want a brand new Magento 2 store from scratch, with no existing code: modern
      magento/project-community-edition=2.4.7-p3 /var/www/html/<project>
    ```
 
-   `auth.json` is also copied into the project root (mode 600), because `sampledata:deploy` reads it there.
+   With sample data, `auth.json` is copied into the project root only while `sampledata:deploy` runs (it reads it there), then removed.
 7. **Site config:** written now, because the Nginx site includes the project's `nginx.conf.sample`, which `create-project` just made. For Apache:
 
    ```apache
@@ -300,7 +319,7 @@ You want a brand new Magento 2 store from scratch, with no existing code: modern
      --search-engine=opensearch --opensearch-host=... --opensearch-port=...
    ```
 
-   Every value is quoted, so names and passwords with spaces work.
+   plus `--backend-frontname=<adminPath>` and, when chosen, the Redis (`--cache-backend`, `--page-cache`, `--session-save`) and RabbitMQ (`--amqp-*`) options. Every value is quoted, so names and passwords with spaces work.
 10. **Local mode:** if `local=true`, disables `Magento_AdminAdobeImsTwoFactorAuth` and `Magento_TwoFactorAuth`.
 11. **Sample data:** if `sampledata=true`, runs `sampledata:deploy` + `setup:upgrade`.
 12. **`run.sh`:** writes a rebuild script in the project root (`chmod +x`, owned by `www-data`):
@@ -317,8 +336,9 @@ You want a brand new Magento 2 store from scratch, with no existing code: modern
     for d in var pub generated; do if [ -d "$d" ]; then sudo chmod -R g+w "$d"; fi; done
     ```
 
-13. **Final build:** `deploy:mode:set developer`, `setup:upgrade`, `setup:di:compile`, `setup:static-content:deploy -f en_US en_GB`, `cache:clean`, `cache:flush`, then permissions again.
-14. **Done:** prints the store URL, the admin URL with `User: <adminUser> (password as entered)`, and `cd <webRoot> && ./run.sh` for rebuilds.
+    With `--production`, `run.sh` puts the store in maintenance mode while it builds, and leaves it there if a step fails.
+13. **Final build:** `deploy:mode:set developer` + `./run.sh`, then permissions again. With `--production` instead: production PHP settings, `deploy:mode:set production`, indexers on schedule, `cron:install`, then `preprod-check.sh` (see [Mode 8](#mode-8-production)).
+14. **Done:** prints the store URL, the admin URL (with the admin path) and `User: <adminUser> (password as entered)`, and `cd <webRoot> && ./run.sh` for rebuilds.
 
 ---
 
@@ -483,8 +503,9 @@ You already have a Git repo with Magento code. You want to clone it, install dep
 8. **Permissions:** same as Magento 2. Never `chmod 777`.
 9. **Composer install:** unless `--skipComposer`, `composer install --no-interaction --optimize-autoloader` as `www-data`, with `xdebug.mode=off`.
 10. **Site config:** unless `--skipVhost`, written after `composer install`. Magento 2 or OpenMage is detected from the project's files.
-11. **Build:** runs `./run.sh` (which uses `sudo -u www-data` for each command), then `deploy:mode:set developer` (best effort), `cache:clean`, `cache:flush`.
-12. **Done:** prints the store and admin URLs, `cd <webRoot> && ./run.sh` for rebuilds, and the update commands.
+11. **Redis / RabbitMQ** (if chosen, Magento 2 only): written into `app/etc/env.php` with `bin/magento setup:config:set`. Needs an `env.php` (from `--envFile` or the repo).
+12. **Build:** runs `./run.sh` (which uses `sudo -u www-data` for each command), then `deploy:mode:set developer` (best effort), `cache:clean`, `cache:flush`. With `--production`: `setup:upgrade`, then the production steps of [Mode 8](#mode-8-production) and the pre-production check.
+13. **Done:** prints the store and admin URLs, `cd <webRoot> && ./run.sh` for rebuilds, and the update commands.
 
 ### Update workflow
 
@@ -586,6 +607,8 @@ Use `--noBackup` to skip it. That is dangerous: interactive mode asks you to typ
    - If `files.tar.gz` or `db.sql.gz` can't be created, the script stops and **deletes nothing**. A failed `.zip` copy is only a warning.
    - With `--noBackup`: prints `[WARN] Backup SKIPPED (--noBackup) - files + DB will be lost forever!` and, in interactive mode, asks you to type `YES`.
 3. **Delete, only after the backup:**
+   - **Cron** (unless both `--keepFiles` and `--keepDb`): removes this project's block from `www-data`'s crontab (`#~ MAGENTO START ... END` blocks and any other line mentioning the project folder). The old crontab is saved in the backup as `crontab.txt`.
+   - **RabbitMQ** (unless `--keepDb`): if `env.php` points at a RabbitMQ on this machine, deletes the project's vhost (with its queues) and user. The default vhost `/` and the `guest` user are never touched; a remote RabbitMQ is left alone. Redis/Valkey data is not touched (cache, sessions only).
    - **Site config** (unless `--keepVhost`): disables and deletes the project's Apache and/or Nginx site (whichever exist), then reloads that server.
    - **Hosts** (unless `--keepHosts`): removes only lines that are exactly `127.0.0.1 <host>` (the ones the installers add), after a timestamped backup of `/etc/hosts`. Other hosts such as `my<host>` are never touched; if the host shares a line with others, it warns instead of editing it.
    - **DB** (unless `--keepDb`): `DROP DATABASE IF EXISTS`.
@@ -624,7 +647,8 @@ Use `--noBackup` to skip it. That is dangerous: interactive mode asks you to typ
   db.sql.gz      <- full DB dump, gzipped
   db.zip         <- the same, as zip
   vhost.conf     <- Apache or Nginx site config (RESTORE.txt says which)
-  env.php        <- DB credentials + config
+  env.php        <- DB credentials + config (incl. Redis / RabbitMQ settings)
+  crontab.txt    <- www-data's crontab before the project's cron was removed (if it had any)
   RESTORE.txt    <- what's inside + restore commands
 ```
 
@@ -665,6 +689,7 @@ Restores a backup made by `uninstall.sh`, on the same or another machine.
 | `--force` | Replace an existing project / DB without asking (it is backed up first) |
 | `--backupDir=PATH` | Where that pre-restore backup goes (default `~/magento-backups`) |
 | `--webServer=NAME` | `apache`, `nginx` or `auto` |
+| `--cacheServer=NAME` | `redis` or `valkey`: what to install if the restored `env.php` uses Redis on this machine and nothing answers (default `redis`) |
 | `--defaults` | No prompts |
 
 ### How it works
@@ -672,6 +697,8 @@ Restores a backup made by `uninstall.sh`, on the same or another machine.
 - If the target folder or DB already exists, restore asks (interactive) or needs `--force` (`--defaults`). Either way the current files and DB are **backed up first** with `uninstall.sh` into `~/magento-backups` (or `--backupDir`). If that backup fails, nothing is replaced.
 - **Site config:** if the backup's `vhost.conf` is for the same server as this machine, it is reused, with paths, host and PHP-FPM socket rewritten for the new project. Otherwise a new site is written for this machine's server.
 - `env.php` is updated with the new DB connection details.
+- **Redis / RabbitMQ:** if the restored `env.php` uses Redis/Valkey or RabbitMQ on this machine and nothing answers, they are installed first (RabbitMQ gets the vhost, user and password from `env.php`), because `setup:upgrade` fails without them. A remote server that doesn't answer is reported as an error.
+- **Cron is not installed** for a production backup: a copy (staging, test) would otherwise send real customer emails. On the live server run `sudo -u www-data php bin/magento cron:install`.
 - If any step failed, the failures are listed at the end and the exit code is 1.
 
 ### Manual restore
@@ -738,6 +765,91 @@ Flags are split between the two steps:
 
 ---
 
+## Mode 8: Production
+
+For a live store. Magento 2 (fresh or existing repo) only; OpenMage ignores `--production`.
+
+```bash
+# Fresh Magento 2, production
+./install.sh --defaults --platform=magento2 --projectDir=shop --host=shop.example.com \
+  --dbPassword=... --adminEmail=you@example.com --adminPassword=... --production
+
+# Valkey instead of Redis, own Redis DBs (second store on the same server)
+./install.sh --defaults --platform=magento2 --projectDir=shop2 --production \
+  --cacheServer=valkey --redisCacheDb=3 --redisPageDb=4 --redisSessionDb=5
+
+# Existing repo, production
+./install.sh --defaults --platform=existing --projectDir=shop --repoUrl=... --production
+
+# Already installed: add Redis + RabbitMQ, and optionally go production
+./services.sh --projectDir=shop
+./services.sh --defaults --projectDir=shop --production
+```
+
+### What `--production` does
+
+| Area | Setting |
+|---|---|
+| Cache + full-page cache | Redis (or Valkey) on `127.0.0.1:6379`, DB `0` and `1` |
+| Sessions | Redis (or Valkey), DB `2` |
+| Message queues | RabbitMQ on `localhost:5672`, own vhost and user (named after the project, random password, stored in `env.php`) |
+| Magento mode | `deploy:mode:set production` (compiles code, deploys static content) |
+| Indexers | `indexer:set-mode schedule`, then a full reindex |
+| Cron | `cron:install --force` for `www-data` (only this project's block is replaced) |
+| Admin | 2FA stays on, admin URL `admin_<random>` (or `--adminPath`), no sample data |
+| PHP | `/etc/php/<ver>/{fpm,apache2,cli}/conf.d/90-magentokit.ini`: `memory_limit 2G`, OPcache 512 MB / 60000 files, `realpath_cache_size 10M`, `display_errors Off`, `expose_php Off` |
+| `env.php` | Not readable by other users (`chmod o-rwx`) |
+| `run.sh` | Maintenance mode on while it rebuilds |
+| Last step | [`preprod-check.sh`](#mode-9-pre-production-check) |
+
+Each part can be used without `--production` too, e.g. `--cacheServer=redis` on a development install.
+
+### Redis or Valkey
+
+- `redis`: `apt install redis-server` (every Ubuntu / Debian).
+- `valkey`: `apt install valkey-server`, packaged in Debian 13+ and Ubuntu 24.10+. On older releases install Valkey yourself; a server already answering on `--redisHost:--redisPort` is used as-is, whichever it is.
+- Magento talks to both the same way (`--cache-backend=redis`).
+- **Several projects on one server:** give each its own three DB numbers. `cache:flush` empties the whole DB, so two projects sharing one flush each other's cache. The pre-production check warns about this.
+- The kit does not change the Redis/Valkey server config. Set `maxmemory` (e.g. `2gb`) and a `maxmemory-policy` there yourself; the check warns when it is unlimited.
+
+### RabbitMQ
+
+- Installed locally (`rabbitmq-server`) when `--amqpHost` is `localhost`. The project gets its own vhost and user with rights on that vhost only; `guest` is refused.
+- A remote RabbitMQ (`--amqpHost=mq.internal`) is only checked: create the vhost and user there first.
+- Re-running keeps the password that is already in `env.php`.
+- Queue consumers are started by Magento's cron (`cron_consumers_runner`). For high volume run them under supervisor instead.
+
+### Not done for you
+
+- **HTTPS:** the site is set up on port 80. Put a certificate in front (e.g. certbot) and set the secure base URLs; the check warns until then.
+- **Web server hardening:** `server_tokens off` (Nginx) or `ServerTokens Prod` (Apache) are checked, not set.
+- **Firewall, backups, monitoring.**
+- **Shared PHP settings:** the PHP settings file applies to every site on that PHP version.
+
+---
+
+## Mode 9: Pre-production Check
+
+```bash
+./preprod-check.sh --projectDir=shop            # PASS / WARN / FAIL per check
+./preprod-check.sh --projectDir=shop --strict   # warnings count as failures too (CI / deploy gate)
+./install.sh --preprod --projectDir=shop
+```
+
+Read-only: it changes nothing. Exit code `0` = no FAIL (and no WARN with `--strict`), `1` = something to fix, `2` = can't check (not a Magento 2 project). The production installs run it at the end.
+
+| Area | Checks |
+|---|---|
+| Magento | Production mode, DB up to date (`setup:db:status`), maintenance mode off, all caches on, indexers on schedule and none needing a reindex, 2FA on, no sample data modules, admin URL not `/admin`, HTTPS base URLs, search engine reachable |
+| `env.php` | `MAGE_MODE`, cache / full-page cache / sessions on Redis and each answering, Redis DBs not shared with other projects in `/var/www/html`, Redis `maxmemory` and version, RabbitMQ reachable and its login working, `env.php` not world-readable |
+| Cron | Cron daemon running, Magento cron in `www-data`'s crontab, last successful job less than 15 minutes ago |
+| PHP | CLI and web PHP 8.2 / 8.3; for the web PHP (FPM or Apache module, its own `php.ini`): `memory_limit`, `display_errors`, Xdebug, OPcache size, `expose_php`, `realpath_cache_size`, required extensions |
+| Services | MySQL, OpenSearch, web server, PHP-FPM, Redis/Valkey, RabbitMQ running and enabled at boot |
+| Web server | Site enabled, config test passes, version hidden, base URLs answer (through 127.0.0.1, so before DNS is switched), static content deployed |
+| Files | No world-writable files, everything owned by `www-data`, no `auth.json` in the project, no unexpected PHP files in `pub/`, disk usage |
+
+---
+
 ## After Install
 
 ```text
@@ -774,6 +886,10 @@ cd /var/www/html/my-project && git pull && composer install && ./run.sh
 | Static content missing / blank page | `cd /var/www/html/<project> && ./run.sh` (`setup:upgrade`, `di:compile`, `static-content:deploy`, cache flush). |
 | Git shows every file modified | `git config core.fileMode false` in the project. Existing-repo mode does this automatically. |
 | Composer slow / out of memory | The scripts already use `php -d xdebug.mode=off`. Raise `memory_limit` to `2G` or `-1` in `php.ini`. |
+| `valkey-server is not in this machine's apt sources` | Valkey isn't packaged for this release: use `--cacheServer=redis`, or install Valkey yourself (it is used if it answers on the port). |
+| `setup:upgrade` fails with an AMQP / connection error | RabbitMQ in `env.php` isn't reachable or the login fails: `./preprod-check.sh --projectDir=<project>` shows which; `./services.sh --projectDir=<project>` fixes a local one. |
+| Store stuck in maintenance mode | A production `./run.sh` or `services.sh --production` step failed. Fix the error, re-run, or `sudo -u www-data php bin/magento maintenance:disable`. |
+| Sessions / carts lost between two shops | Both use the same Redis DBs. Give each its own `--redisCacheDb` / `--redisPageDb` / `--redisSessionDb` (`./services.sh` can change them). |
 
 ---
 
@@ -789,6 +905,8 @@ magentokit/
   restore.sh
   reinstall.sh
   site.sh
+  services.sh
+  preprod-check.sh
   ui.sh
   install-web.sh
   web-ui.py
@@ -804,11 +922,11 @@ magentokit/
 
 ~/magento-backups/
   my-project-20261214-101500/
-    files.tar.gz  files.zip  db.sql.gz  db.zip  vhost.conf  env.php  RESTORE.txt
+    files.tar.gz  files.zip  db.sql.gz  db.zip  vhost.conf  env.php  crontab.txt  RESTORE.txt
 ```
 
 ---
 
 ## Scripts
 
-The scripts themselves are the reference: run any of them with `--help`. Shared helpers (name checks, `/etc/hosts` editing, MySQL login, PHP switching, Apache / Nginx site config) live in `common.sh`, which every script sources, so keep all the files together in one folder.
+The scripts themselves are the reference: run any of them with `--help`. Shared helpers (name checks, `/etc/hosts` editing, MySQL login, PHP switching, Apache / Nginx site config, Redis / RabbitMQ setup, production steps) live in `common.sh`, which every script sources, so keep all the files together in one folder.

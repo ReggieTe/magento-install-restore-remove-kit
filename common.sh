@@ -270,3 +270,240 @@ site_remove() {
   [ "$removed" = true ] || echo "[SKIP] No Apache/Nginx site found for $project"
   return 0
 }
+
+# =====================================================================
+# Production services (Magento 2):
+#   Redis or Valkey -> default cache, full-page cache and sessions (one server, three DB numbers)
+#   RabbitMQ        -> message queues (one vhost + user per project)
+# Callers define get_val / get_yn / OVERRIDES and set projectDir + production before services_read_options.
+# =====================================================================
+_is_local() { case "$1" in localhost|127.0.0.1|::1) return 0 ;; *) return 1 ;; esac; }
+tcp_open() { timeout 3 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null; }
+random_secret() { head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+# kv_cli -> valkey-cli or redis-cli, whichever is installed (empty if neither)
+kv_cli() { if command -v valkey-cli >/dev/null 2>&1; then echo valkey-cli; elif command -v redis-cli >/dev/null 2>&1; then echo redis-cli; fi; }
+# kv_cmd HOST PORT PASSWORD CMD... -> run one command against Redis/Valkey (password via env, not argv)
+kv_cmd() {
+  local h="$1" p="$2" pw="$3" cli; shift 3; cli=$(kv_cli)
+  [ -n "$cli" ] || return 1
+  if [ -n "$pw" ]; then REDISCLI_AUTH="$pw" VALKEYCLI_AUTH="$pw" timeout 5 "$cli" -h "$h" -p "$p" "$@" 2>/dev/null
+  else timeout 5 "$cli" -h "$h" -p "$p" "$@" 2>/dev/null; fi
+}
+# kv_ping HOST PORT [PASSWORD] -> true if a Redis/Valkey server answers PONG (works without redis-cli too)
+kv_ping() {
+  local r
+  if [ -n "$(kv_cli)" ]; then r=$(kv_cmd "$1" "$2" "${3:-}" ping) || return 1
+  else
+    r=$(KV_PW="${3:-}" timeout 3 bash -c 'exec 3<>"/dev/tcp/$0/$1" || exit 1
+      if [ -n "$KV_PW" ]; then LC_ALL=C; printf "*2\r\n\$4\r\nAUTH\r\n\$%d\r\n%s\r\n" "${#KV_PW}" "$KV_PW" >&3; read -r _ <&3; fi
+      printf "PING\r\n" >&3; read -r l <&3; printf "%s" "$l"' "$1" "$2" 2>/dev/null) || return 1
+  fi
+  [[ "$r" == *PONG* ]]
+}
+
+# services_read_options: --cacheServer, --redis*, --rabbitmq, --amqp* (defaults depend on $production)
+# services_read_options [on] - "on" makes Redis + RabbitMQ the default even without --production
+services_read_options() {
+  local defCache=none defMq=n
+  if [ "$production" = true ] || [ "${1:-}" = on ]; then defCache=redis; defMq=y; fi
+  get_val "cacheServer" "$defCache" "Cache + session server: redis, valkey or none"
+  case "$cacheServer" in redis|valkey|none) ;; *) echo "[ERROR] --cacheServer must be redis, valkey or none (got '$cacheServer')"; exit 1 ;; esac
+  redisHost="${OVERRIDES[redisHost]:-127.0.0.1}"; redisPort="${OVERRIDES[redisPort]:-6379}"; redisPassword="${OVERRIDES[redisPassword]:-}"
+  redisCacheDb="${OVERRIDES[redisCacheDb]:-0}"; redisPageDb="${OVERRIDES[redisPageDb]:-1}"; redisSessionDb="${OVERRIDES[redisSessionDb]:-2}"
+  local d
+  for d in "$redisCacheDb" "$redisPageDb" "$redisSessionDb"; do [[ "$d" =~ ^[0-9]+$ ]] || { echo "[ERROR] Redis DB numbers must be 0-15 (got '$d')"; exit 1; }; done
+  if [ "$cacheServer" != none ] && { [ "$redisCacheDb" = "$redisPageDb" ] || [ "$redisCacheDb" = "$redisSessionDb" ] || [ "$redisPageDb" = "$redisSessionDb" ]; }; then
+    echo "[ERROR] --redisCacheDb, --redisPageDb and --redisSessionDb must all differ (cache:flush empties the whole DB)"; exit 1
+  fi
+  [[ "$redisPort" =~ ^[0-9]+$ ]] || { echo "[ERROR] Invalid --redisPort '$redisPort'"; exit 1; }
+  check_host_name "$redisHost"
+  get_yn "rabbitmq" "$defMq" "Use RabbitMQ for message queues?"
+  amqpHost="${OVERRIDES[amqpHost]:-localhost}"; amqpPort="${OVERRIDES[amqpPort]:-5672}"
+  amqpVhost="${OVERRIDES[amqpVhost]:-$projectDir}"; amqpUser="${OVERRIDES[amqpUser]:-$projectDir}"; amqpPassword="${OVERRIDES[amqpPassword]:-}"
+  [[ "$amqpPort" =~ ^[0-9]+$ ]] || { echo "[ERROR] Invalid --amqpPort '$amqpPort'"; exit 1; }
+  [[ "$amqpVhost" =~ ^/?[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || { echo "[ERROR] Invalid --amqpVhost '$amqpVhost'"; exit 1; }
+  [[ "$amqpUser" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || { echo "[ERROR] Invalid --amqpUser '$amqpUser'"; exit 1; }
+  if [ "$rabbitmq" = true ] && [ "$amqpUser" = guest ]; then echo "[ERROR] Don't use the RabbitMQ 'guest' user - pick another --amqpUser"; exit 1; fi
+  check_host_name "$amqpHost"
+}
+services_summary() {
+  if [ "$cacheServer" = none ]; then echo "Cache/session: files + DB (no Redis/Valkey)"
+  else echo "Cache/session: $cacheServer @ $redisHost:$redisPort (cache db $redisCacheDb, page db $redisPageDb, session db $redisSessionDb)"; fi
+  if [ "$rabbitmq" = true ]; then echo "Queues       : RabbitMQ @ $amqpHost:$amqpPort (vhost $amqpVhost, user $amqpUser)"; else echo "Queues       : MySQL (no RabbitMQ)"; fi
+}
+
+# cache_server_setup redis|valkey HOST PORT [PASSWORD] - install + start locally, or check a remote one
+cache_server_setup() {
+  local kind="$1" h="$2" p="$3" pw="${4:-}" pkg i
+  pkg="$kind-server"
+  if kv_ping "$h" "$p" "$pw"; then
+    echo "[SKIP] A Redis-compatible server already answers on $h:$p - using it"
+    if [ "$kind" = valkey ] && [ -n "$(kv_cli)" ] && ! kv_cmd "$h" "$p" "$pw" info server | grep -q '^valkey_version'; then
+      echo "[WARN] You asked for Valkey, but the server on $h:$p is Redis - Magento works with either"
+    fi
+    return 0
+  fi
+  if ! _is_local "$h"; then echo "[ERROR] Nothing answers on $h:$p (remote $kind host - install it there, or check --redisHost/--redisPort/--redisPassword)"; exit 1; fi
+  if [ "$p" != 6379 ]; then echo "[ERROR] Nothing answers on $h:$p. A local $pkg install listens on 6379 - drop --redisPort or configure that port yourself"; exit 1; fi
+  if dpkg -s "$pkg" >/dev/null 2>&1; then echo "[SKIP] $pkg already installed";
+  elif ! apt-cache show "$pkg" >/dev/null 2>&1; then
+    echo "[ERROR] $pkg is not in this machine's apt sources."
+    if [ "$kind" = valkey ]; then echo "        Valkey is packaged in Debian 13+ and Ubuntu 24.10+. Use --cacheServer=redis, or install Valkey yourself and re-run (a server answering on $h:$p is used as-is)."; fi
+    exit 1
+  else echo "[INSTALL] $pkg"; sudo apt-get install -y "$pkg"; fi
+  sudo systemctl enable "$pkg"; sudo systemctl start "$pkg"
+  for i in $(seq 1 15); do kv_ping "$h" "$p" "$pw" && break; sleep 1; done
+  kv_ping "$h" "$p" "$pw" || { echo "[ERROR] $pkg is installed but does not answer on $h:$p - check: sudo systemctl status $pkg"; exit 1; }
+  echo "[OK] $kind running on $h:$p"
+}
+
+# rabbitmq_setup HOST PORT VHOST USER PASSWORD - local: install, create vhost + user; remote: check the port
+rabbitmq_setup() {
+  local h="$1" p="$2" vhost="$3" user="$4" pw="$5" i
+  if [ -z "$user" ] || [ "$user" = guest ]; then echo "[ERROR] RabbitMQ user '${user:-<empty>}' - refusing to create or change it (use a dedicated user)"; return 1; fi
+  if ! _is_local "$h"; then
+    tcp_open "$h" "$p" || { echo "[ERROR] RabbitMQ not reachable on $h:$p"; exit 1; }
+    echo "[OK] RabbitMQ reachable on $h:$p (remote: vhost '$vhost' and user '$user' must already exist there)"; return 0
+  fi
+  if dpkg -s rabbitmq-server >/dev/null 2>&1; then echo "[SKIP] rabbitmq-server already installed"; else echo "[INSTALL] rabbitmq-server"; sudo apt-get install -y rabbitmq-server; fi
+  sudo systemctl enable rabbitmq-server; sudo systemctl start rabbitmq-server
+  for i in $(seq 1 30); do sudo rabbitmqctl -q status >/dev/null 2>&1 && break; sleep 2; done
+  sudo rabbitmqctl -q status >/dev/null 2>&1 || { echo "[ERROR] rabbitmq-server did not start - check: sudo systemctl status rabbitmq-server"; exit 1; }
+  if sudo rabbitmqctl -q list_vhosts name | grep -qxF -- "$vhost"; then echo "[SKIP] RabbitMQ vhost $vhost exists"; else sudo rabbitmqctl -q add_vhost "$vhost"; echo "[OK] RabbitMQ vhost $vhost created"; fi
+  if sudo rabbitmqctl -q list_users | awk '{print $1}' | grep -qxF -- "$user"; then sudo rabbitmqctl -q change_password "$user" "$pw" >/dev/null; echo "[OK] RabbitMQ user $user: password set";
+  else sudo rabbitmqctl -q add_user "$user" "$pw" >/dev/null; echo "[OK] RabbitMQ user $user created"; fi
+  sudo rabbitmqctl -q set_permissions -p "$vhost" "$user" ".*" ".*" ".*"
+  echo "[OK] RabbitMQ: $user has full access to vhost $vhost only"
+}
+# rabbitmq_remove VHOST USER - used by uninstall.sh; never touches the default vhost or guest
+rabbitmq_remove() {
+  local vhost="$1" user="$2"
+  command -v rabbitmqctl >/dev/null 2>&1 || [ -x /usr/sbin/rabbitmqctl ] || return 0
+  if [ -n "$vhost" ] && [ "$vhost" != "/" ] && sudo rabbitmqctl -q list_vhosts name 2>/dev/null | grep -qxF -- "$vhost"; then
+    sudo rabbitmqctl -q delete_vhost "$vhost" && echo "[OK] RabbitMQ vhost $vhost deleted (with its queues)"
+  fi
+  if [ -n "$user" ] && [ "$user" != guest ] && sudo rabbitmqctl -q list_users 2>/dev/null | awk '{print $1}' | grep -qxF -- "$user"; then
+    sudo rabbitmqctl -q delete_user "$user" && echo "[OK] RabbitMQ user $user deleted"
+  fi
+  return 0
+}
+
+# services_setup - install/check what services_read_options chose. Needs $PHP_WANTED for the sockets extension.
+services_setup() {
+  if [ "$cacheServer" != none ]; then cache_server_setup "$cacheServer" "$redisHost" "$redisPort" "$redisPassword"; fi
+  if [ "$rabbitmq" = true ]; then
+    # Re-run: keep the password env.php already has for this user, else make one
+    if [ -z "$amqpPassword" ] && [ -n "${webRoot:-}" ] && [ -f "$webRoot/app/etc/env.php" ] && [ "$(env_get "$webRoot" queue/amqp/user)" = "$amqpUser" ]; then
+      amqpPassword=$(env_get "$webRoot" queue/amqp/password || true)
+    fi
+    [ -n "$amqpPassword" ] || amqpPassword=$(random_secret)
+    # php-amqplib (Magento's AMQP client) needs ext-sockets
+    php -m | grep -qi '^sockets$' || { echo "[INSTALL] php$PHP_WANTED-sockets"; sudo apt-get install -y "php$PHP_WANTED-common"; }
+    rabbitmq_setup "$amqpHost" "$amqpPort" "$amqpVhost" "$amqpUser" "$amqpPassword"
+  fi
+}
+# magento_services_args -> SVC_ARGS: options for bin/magento setup:install / setup:config:set
+magento_services_args() {
+  SVC_ARGS=()
+  if [ "$cacheServer" != none ]; then
+    SVC_ARGS+=(--cache-backend=redis --cache-backend-redis-server="$redisHost" --cache-backend-redis-port="$redisPort" --cache-backend-redis-db="$redisCacheDb"
+      --page-cache=redis --page-cache-redis-server="$redisHost" --page-cache-redis-port="$redisPort" --page-cache-redis-db="$redisPageDb"
+      --session-save=redis --session-save-redis-host="$redisHost" --session-save-redis-port="$redisPort" --session-save-redis-db="$redisSessionDb")
+    if [ -n "$redisPassword" ]; then
+      SVC_ARGS+=(--cache-backend-redis-password="$redisPassword" --page-cache-redis-password="$redisPassword" --session-save-redis-password="$redisPassword")
+    fi
+  fi
+  if [ "$rabbitmq" = true ]; then
+    SVC_ARGS+=(--amqp-host="$amqpHost" --amqp-port="$amqpPort" --amqp-user="$amqpUser" --amqp-password="$amqpPassword" --amqp-virtualhost="$amqpVhost")
+  fi
+}
+
+# env_get WEBROOT PATH -> value at PATH (a/b/c) in app/etc/env.php, read as www-data; arrays as JSON. Exit 1 if missing.
+env_get() {
+  sudo -u www-data php -r '
+    $e = @include $argv[1]; if (!is_array($e)) exit(1);
+    foreach (explode("/", $argv[2]) as $k) { if (!is_array($e) || !array_key_exists($k, $e)) exit(1); $e = $e[$k]; }
+    echo is_array($e) ? json_encode($e) : (is_bool($e) ? ($e ? "true" : "false") : $e);' -- "$1/app/etc/env.php" "$2" 2>/dev/null
+}
+
+# php_production_ini VERSION - Magento's recommended production PHP settings, for the web SAPIs and the CLI.
+# Applies to EVERY site on this PHP version. opcache.validate_timestamps is left on (code changes still show up).
+php_production_ini() {
+  local v="$1" sapi dir
+  for sapi in fpm apache2 cli; do
+    dir="/etc/php/$v/$sapi/conf.d"; [ -d "$dir" ] || continue
+    sudo tee "$dir/90-magentokit.ini" > /dev/null <<'INI'
+; Written by magentokit (production install). Applies to every site on this PHP version.
+memory_limit = 2G
+realpath_cache_size = 10M
+realpath_cache_ttl = 7200
+display_errors = Off
+expose_php = Off
+opcache.enable = 1
+opcache.memory_consumption = 512
+opcache.interned_strings_buffer = 32
+opcache.max_accelerated_files = 60000
+opcache.save_comments = 1
+opcache.consistency_checks = 0
+INI
+    echo "[OK] $dir/90-magentokit.ini"
+  done
+  if systemctl cat "php$v-fpm" >/dev/null 2>&1; then sudo systemctl restart "php$v-fpm"; fi
+  if systemctl is-active --quiet apache2 2>/dev/null; then sudo systemctl reload apache2; fi
+}
+
+# write_run_sh WEBROOT production|developer "LANGS" - rebuild script in the project root
+write_run_sh() {
+  local root="$1" mode="$2" langs="${3:-en_US en_GB}"
+  if [ "$mode" = production ]; then
+    sudo tee "$root/run.sh" > /dev/null <<EOS
+#!/bin/bash
+# Production rebuild: the store is in maintenance mode while code is compiled.
+# If a step fails the store STAYS in maintenance mode: fix it and run ./run.sh again
+# (or bring it back as-is: sudo -u www-data php bin/magento maintenance:disable).
+set -e
+cd "\$(dirname "\$0")"
+trap 'echo "[ERROR] Build failed - store left in maintenance mode"' ERR
+sudo -u www-data php bin/magento maintenance:enable
+sudo -u www-data php bin/magento setup:upgrade
+sudo -u www-data php bin/magento setup:di:compile
+sudo -u www-data php bin/magento setup:static-content:deploy -f $langs
+sudo -u www-data php bin/magento cache:flush
+for d in var pub generated; do if [ -d "\$d" ]; then sudo chmod -R g+w "\$d"; fi; done
+sudo -u www-data php bin/magento maintenance:disable
+EOS
+  else
+    sudo tee "$root/run.sh" > /dev/null <<EOS
+#!/bin/bash
+set -e
+cd "\$(dirname "\$0")"
+sudo -u www-data php bin/magento setup:upgrade
+sudo -u www-data php bin/magento setup:di:compile
+sudo -u www-data php bin/magento setup:static-content:deploy -f $langs
+sudo -u www-data php bin/magento cache:clean
+sudo -u www-data php bin/magento cache:flush
+for d in var pub generated; do if [ -d "\$d" ]; then sudo chmod -R g+w "\$d"; fi; done
+EOS
+  fi
+  sudo chmod +x "$root/run.sh"; sudo chown www-data:www-data "$root/run.sh"
+}
+
+# magento_go_production WEBROOT - production mode (compiles DI + deploys static content),
+# indexers on schedule, Magento cron for www-data. Run after setup:install / setup:upgrade.
+magento_go_production() {
+  local root="$1"
+  # env.php holds DB / RabbitMQ / Redis passwords: owner + group (www-data) only
+  sudo chmod o-rwx "$root/app/etc/env.php" 2>/dev/null || true
+  ( cd "$root"
+    if ! command -v cron >/dev/null 2>&1 && [ ! -x /usr/sbin/cron ]; then echo "[INSTALL] cron"; sudo apt-get install -y cron; fi
+    sudo systemctl enable cron; sudo systemctl start cron
+    echo "[INFO] deploy:mode:set production (compiles code + deploys static content - this takes a while)"
+    sudo -u www-data php bin/magento deploy:mode:set production
+    sudo -u www-data php bin/magento indexer:set-mode schedule
+    # --force replaces only THIS installation's block in www-data's crontab (other projects keep theirs)
+    sudo -u www-data php bin/magento cron:install --force
+    sudo -u www-data php bin/magento indexer:reindex || echo "[WARN] indexer:reindex reported errors - cron will retry"
+    sudo -u www-data php bin/magento cache:flush
+  )
+  sudo crontab -u www-data -l 2>/dev/null | grep -qF "$root/bin/magento cron:run" && echo "[OK] Magento cron installed for www-data" || echo "[WARN] Magento cron not found in www-data's crontab - run: sudo -u www-data php $root/bin/magento cron:install"
+}

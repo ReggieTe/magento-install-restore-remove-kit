@@ -26,7 +26,8 @@ for arg in "$@"; do
       echo "Usage: ./uninstall.sh --projectDir=NAME [options]"
       echo "  --host=HOST --dbName=NAME --dbUser=USER --dbPassword=PASS --dbHost=HOST"
       echo "  --keepDb --keepFiles --keepVhost --keepHosts --backupDir=PATH --noBackup --defaults"
-      echo "Backup: files.tar.gz + files.zip + db.sql.gz + db.zip + vhost.conf + env.php + RESTORE.txt"
+      echo "Backup: files.tar.gz + files.zip + db.sql.gz + db.zip + vhost.conf + env.php + crontab.txt + RESTORE.txt"
+      echo "Also removes the project's Magento cron (www-data crontab) and, unless --keepDb, its local RabbitMQ vhost + user."
       exit 0 ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
     --keepDb|--keepFiles|--keepVhost|--keepHosts|--noBackup|--skipBackup|--backup) OVERRIDES["${arg#--}"]="true" ;;
@@ -158,6 +159,26 @@ else
   echo "[WARN] Backup SKIPPED (--noBackup) - files + DB will be lost forever!"
   if [ "$NON_INTERACTIVE" = false ]; then read -p "Are you sure? Type YES to continue without backup: " noBackupConfirm; [ "$noBackupConfirm" = "YES" ] || { echo "Aborted."; exit 1; }; fi
 fi
+# --- Magento cron: its lines would keep running against deleted files / a dropped DB ---
+if [ "$keepFiles" = "false" ] || [ "$keepDb" = "false" ]; then
+  if cronNow=$(sudo crontab -u www-data -l 2>/dev/null) && printf '%s\n' "$cronNow" | grep -qF "$webRoot/"; then
+    if [ "$doBackup" = "true" ]; then printf '%s\n' "$cronNow" | sudo tee "$backupPath/crontab.txt" > /dev/null; fi
+    # Drop whole "#~ MAGENTO START/END" blocks that mention this project, plus any other line that does
+    printf '%s\n' "$cronNow" | awk -v r="$webRoot/" '
+      /^#~ MAGENTO START/ { inb=1; buf=$0 "\n"; hit=0; next }
+      inb { buf=buf $0 "\n"; if (index($0, r)) hit=1; if ($0 ~ /^#~ MAGENTO END/) { if (!hit) printf "%s", buf; inb=0 }; next }
+      !index($0, r) { print }
+      END { if (inb && !hit) printf "%s", buf }' | sudo crontab -u www-data -
+    echo "[OK] Magento cron for $projectDir removed from www-data's crontab"
+  else echo "[SKIP] No cron entries for $webRoot"; fi
+fi
+# --- RabbitMQ vhost + user of this project (local server only; read from env.php before the files go) ---
+if [ "$keepDb" = "false" ] && [ -f "$webRoot/app/etc/env.php" ]; then
+  mqHost=$(env_get "$webRoot" queue/amqp/host || true)
+  if [ -n "$mqHost" ] && _is_local "$mqHost"; then
+    rabbitmq_remove "$(env_get "$webRoot" queue/amqp/virtualhost || true)" "$(env_get "$webRoot" queue/amqp/user || true)"
+  elif [ -n "$mqHost" ]; then echo "[INFO] RabbitMQ on $mqHost is remote - its vhost/user are left alone"; fi
+fi
 if [ "$keepVhost" = "false" ]; then
   echo "[REMOVE] Site config for $projectDir"; site_remove "$projectDir"
 elif [ "$keepFiles" = "false" ] && grep -qs "include $webRoot/nginx.conf.sample" "/etc/nginx/sites-available/$projectDir.conf"; then
@@ -170,5 +191,5 @@ fi
 if [ "$keepDb" = "false" ]; then echo "[REMOVE] Dropping DB $dbName"; db_sql -e "DROP DATABASE IF EXISTS \`$dbName\`;" && echo "[OK] DB dropped" || echo "[WARN] Could not drop DB"; fi
 if [ "$keepFiles" = "false" ]; then if [ -d "$webRoot" ]; then echo "[REMOVE] Deleting $webRoot"; sudo rm -rf "$webRoot"; echo "[OK] Files deleted"; else echo "[SKIP] Files not found"; fi; fi
 echo ""; echo "=========================================="; echo "UNINSTALL DONE: $projectDir"
-if [ "$doBackup" = "true" ]; then echo "Backup saved: $backupPath"; echo "  - files.tar.gz + files.zip (code + media, no cache/static)"; echo "  - db.sql.gz + db.zip (full DB)"; echo "  - vhost.conf + env.php + RESTORE.txt"; echo "Restore: ./restore.sh --backup=$backupPath --projectDir=$projectDir"; fi
+if [ "$doBackup" = "true" ]; then echo "Backup saved: $backupPath"; echo "  - files.tar.gz + files.zip (code + media, no cache/static)"; echo "  - db.sql.gz + db.zip (full DB)"; echo "  - vhost.conf + env.php (+ crontab.txt) + RESTORE.txt"; echo "Restore: ./restore.sh --backup=$backupPath --projectDir=$projectDir"; fi
 echo "=========================================="

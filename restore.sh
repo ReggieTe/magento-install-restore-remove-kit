@@ -42,6 +42,8 @@ for arg in "$@"; do
       echo "  --backupDir=PATH     Where that pre-restore backup goes (default: ~/magento-backups)"
       echo "  --webServer=NAME     apache | nginx | auto (default auto: the one running/installed,"
       echo "                       else the one the backup's site config was written for)"
+      echo "  --cacheServer=NAME   redis | valkey: what to install if the restored env.php uses Redis on this"
+      echo "                       machine and nothing answers there (default redis). RabbitMQ is set up the same way."
       echo "  --defaults           Use defaults, no prompts"
       exit 0 ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
@@ -276,6 +278,34 @@ if [ "$skipVhost" = false ]; then
     fi
   fi
 else echo "[SKIP] Vhost/hosts restore"; fi
+# --- Services the restored env.php expects (Redis/Valkey, RabbitMQ): setup:upgrade fails without them ---
+if [ -f "$webRoot/bin/magento" ] && [ -f "$webRoot/app/etc/env.php" ]; then
+  restoreKv="${OVERRIDES[cacheServer]:-redis}"; case "$restoreKv" in redis|valkey) ;; *) restoreKv=redis ;; esac
+  for k in cache/frontend/default/backend_options cache/frontend/page_cache/backend_options session/redis; do
+    rh=$(env_get "$webRoot" "$k/server" || env_get "$webRoot" "$k/host" || true); [ -n "$rh" ] || continue
+    [ "$k" = session/redis ] || case "$(env_get "$webRoot" "${k%/backend_options}/backend" || true)" in *[Rr]edis*) ;; *) continue ;; esac
+    [ "$k" != session/redis ] || [ "$(env_get "$webRoot" session/save || true)" = redis ] || continue
+    rp=$(env_get "$webRoot" "$k/port" || echo 6379); rpw=$(env_get "$webRoot" "$k/password" || true)
+    if kv_ping "$rh" "$rp" "$rpw"; then continue; fi
+    echo ""; echo "=== env.php uses Redis on $rh:$rp - not answering ==="
+    if _is_local "$rh"; then ( cache_server_setup "$restoreKv" "$rh" "$rp" "$rpw" ) || fail "Redis/Valkey for $projectDir could not be set up on $rh:$rp"
+    else fail "env.php uses Redis on $rh:$rp, which does not answer - fix app/etc/env.php or ./services.sh --projectDir=$projectDir"; fi
+    break
+  done
+  mqHost=$(env_get "$webRoot" queue/amqp/host || true)
+  if [ -n "$mqHost" ]; then
+    mqPort=$(env_get "$webRoot" queue/amqp/port || echo 5672)
+    if _is_local "$mqHost"; then
+      echo ""; echo "=== env.php uses RabbitMQ on $mqHost - making sure its vhost + user exist ==="
+      ( rabbitmq_setup "$mqHost" "$mqPort" "$(env_get "$webRoot" queue/amqp/virtualhost || echo /)" "$(env_get "$webRoot" queue/amqp/user)" "$(env_get "$webRoot" queue/amqp/password)" ) \
+        || fail "RabbitMQ for $projectDir could not be set up - ./services.sh --projectDir=$projectDir"
+    elif ! tcp_open "$mqHost" "$mqPort"; then fail "env.php uses RabbitMQ on $mqHost:$mqPort, which is not reachable"; fi
+  fi
+  if [ "$(env_get "$webRoot" MAGE_MODE || true)" = production ]; then
+    echo "[INFO] This is a production backup. Magento cron is NOT installed by restore (a copy would send real customer"
+    echo "       emails). On the live server: sudo -u www-data php $webRoot/bin/magento cron:install"
+  fi
+fi
 if [ "$skipBuild" = false ] && [ -d "$webRoot" ] && [ -f "$webRoot/bin/magento" ]; then
   echo ""; echo "=== Rebuilding (setup:upgrade + di:compile + static deploy) ==="; cd "$webRoot"
   sudo -u www-data php bin/magento setup:upgrade || fail "setup:upgrade failed - check env.php / DB"

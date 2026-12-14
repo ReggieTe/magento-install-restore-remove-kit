@@ -86,6 +86,7 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
   <button class="tab" data-tab="uninstall">Uninstall</button>
   <button class="tab" data-tab="reinstall">Reinstall</button>
   <button class="tab" data-tab="restore">Restore</button>
+  <button class="tab" data-tab="production">Production</button>
 </div>
 <section class="card" data-panel="magento2">
   <h2>Magento 2.4.7-p3 — Fresh Install</h2><p>PHP 8.3 • OpenSearch • DocumentRoot <code>.../pub</code></p>
@@ -105,6 +106,13 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
     <label class="check"><input type="checkbox" id="m2-local" checked> Local mode (disable 2FA)</label>
     <label class="check"><input type="checkbox" id="m2-sample" checked> Install sample data</label>
   </div><br>
+  <details><summary>Production (Redis / RabbitMQ / production mode)</summary>
+  <div class="grid">
+    <label class="check"><input type="checkbox" id="m2-prod"> Production install (2FA on, no sample data, cron, pre-production check)</label>
+    <div><label>Cache + sessions</label><select id="m2-cache"><option value="">default (Redis if production, else none)</option><option value="redis">Redis</option><option value="valkey">Valkey</option><option value="none">None (files + DB)</option></select></div>
+    <div><label>Redis DBs: cache page session</label><input id="m2-redisdbs" value="0 1 2"></div>
+    <div><label>RabbitMQ</label><select id="m2-mq"><option value="">default (yes if production)</option><option value="true">Yes</option><option value="false">No (MySQL queue)</option></select></div>
+  </div></details><br>
   <button class="btn btn-install" onclick="doInstall('magento2')">Install Magento 2</button>
 </section>
 <section class="card" data-panel="openmage" style="display:none">
@@ -137,6 +145,13 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
     <label class="check"><input type="checkbox" id="ex-skipDb"> Skip DB create</label>
     <label class="check"><input type="checkbox" id="ex-skipVhost"> Skip vhost/hosts</label>
   </div><br>
+  <details><summary>Production (Redis / RabbitMQ / production mode)</summary>
+  <div class="grid">
+    <label class="check"><input type="checkbox" id="ex-prod"> Production install (2FA on, no sample data, cron, pre-production check)</label>
+    <div><label>Cache + sessions</label><select id="ex-cache"><option value="">default (Redis if production, else none)</option><option value="redis">Redis</option><option value="valkey">Valkey</option><option value="none">None (files + DB)</option></select></div>
+    <div><label>Redis DBs: cache page session</label><input id="ex-redisdbs" value="0 1 2"></div>
+    <div><label>RabbitMQ</label><select id="ex-mq"><option value="">default (yes if production)</option><option value="true">Yes</option><option value="false">No (MySQL queue)</option></select></div>
+  </div></details><br>
   <button class="btn btn-install" onclick="doInstall('existing')">Install Existing Repo</button>
 </section>
 <section class="card" data-panel="both" style="display:none">
@@ -148,13 +163,25 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
   </div><br>
   <button class="btn btn-install" onclick="doInstall('both')">Install Both</button>
 </section>
+<section class="card" data-panel="production" style="display:none">
+  <h2>Production — Services + Pre-production Check</h2><p>For an installed Magento 2 project: add Redis/Valkey + RabbitMQ (written to env.php), optionally switch to production mode. The check only reads, it changes nothing.</p>
+  <div class="grid">
+    <div><label>Project Dir *</label><input id="pr-project" value="my-project"></div>
+    <div><label>Cache + sessions</label><select id="pr-cache"><option value="redis">Redis</option><option value="valkey">Valkey</option><option value="none">None (files + DB)</option></select></div>
+    <div><label>Redis DBs: cache page session</label><input id="pr-redisdbs" value="0 1 2"></div>
+    <div><label>RabbitMQ</label><select id="pr-mq"><option value="true">Yes</option><option value="false">No (MySQL queue)</option></select></div>
+    <label class="check"><input type="checkbox" id="pr-prod"> Also switch to production (maintenance mode while it compiles)</label>
+    <label class="check"><input type="checkbox" id="pr-strict"> Check: count warnings as failures (--strict)</label>
+  </div><br>
+  <div class="row"><button class="btn btn-install" onclick="doServices()">Set up services</button> <button class="btn btn-reinstall" onclick="doPreprod()">Run pre-production check</button></div>
+</section>
 <section class="card" data-panel="uninstall" style="display:none">
   <h2>Uninstall — Backup First, Then Delete</h2><p>Backup is ON by default. Creates files.tar.gz + files.zip + db.sql.gz + db.zip. Type project name to confirm.</p>
   <div class="grid">
     <div><label>Project Dir to Uninstall *</label><input id="un-project" value="my-project"></div>
     <div><label>Host to Remove</label><input id="un-host" value="my-project.magento.com.local"></div>
     <div><label>DB to Drop</label><input id="un-db" value="my-project"></div>
-    <div><label>Backup Dir</label><input id="un-backupdir" value="~/magento-backups"></div>
+    <div><label>Backup Dir</label><input id="un-backupdir" placeholder="~/magento-backups (default)"></div>
     <div style="grid-column:1/-1"><label>Type project name to confirm *</label><input id="un-confirm" placeholder="Type exactly: my-project"></div>
   </div><br>
   <div class="grid">
@@ -216,6 +243,7 @@ document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{
 });
 function v(id){return document.getElementById(id).value.trim()}
 function c(id){return document.getElementById(id).checked}
+function prod(px){ return {production:c(px+'-prod'),cacheServer:v(px+'-cache'),redisDbs:v(px+'-redisdbs'),rabbitmq:v(px+'-mq')}; }
 async function post(path,data){ const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Token':TOKEN},body:JSON.stringify(data)}); const j=await r.json(); if(!r.ok){alert(j.error||('HTTP '+r.status)); throw new Error(j.error)} return j; }
 function startPoll(job){ currentJob=job; clearInterval(pollTimer); pollTimer=setInterval(refreshLog,1500); refreshLog(); }
 async function refreshLog(){
@@ -231,9 +259,9 @@ async function refreshLog(){
 function clearLog(){document.getElementById('log').textContent='Cleared.'}
 async function doInstall(platform){
   let data={platform};
-  if(platform==='magento2'){ data={platform,projectDir:v('m2-project'),host:v('m2-host'),dbPassword:v('m2-dbpass'),adminUser:v('m2-adminuser'),adminPassword:v('m2-adminpass'),adminEmail:v('m2-adminemail'),language:v('m2-lang'),currency:v('m2-currency'),timezone:v('m2-tz'),webServer:v('m2-ws'),local:c('m2-local'),sampledata:c('m2-sample')}; }
+  if(platform==='magento2'){ data={platform,projectDir:v('m2-project'),host:v('m2-host'),dbPassword:v('m2-dbpass'),adminUser:v('m2-adminuser'),adminPassword:v('m2-adminpass'),adminEmail:v('m2-adminemail'),language:v('m2-lang'),currency:v('m2-currency'),timezone:v('m2-tz'),webServer:v('m2-ws'),local:c('m2-local'),sampledata:c('m2-sample'),...prod('m2')}; if(data.production&&(data.local||data.sampledata)&&!confirm('Production install with local mode / sample data ticked - continue anyway?'))return; }
   else if(platform==='openmage'){ data={platform,projectDir:v('om-project'),host:v('om-host'),dbPassword:v('om-dbpass'),adminUser:v('om-adminuser'),adminPassword:v('om-adminpass'),adminEmail:v('om-adminemail'),webServer:v('om-ws'),sampledata:c('om-sample')}; }
-  else if(platform==='existing'){ data={platform,projectDir:v('ex-project'),host:v('ex-host'),repoUrl:v('ex-repo'),branch:v('ex-branch'),envFile:v('ex-env'),dbPassword:v('ex-dbpass'),webServer:v('ex-ws'),skipComposer:c('ex-skipComposer'),skipDbCreate:c('ex-skipDb'),skipVhost:c('ex-skipVhost')}; }
+  else if(platform==='existing'){ data={platform,projectDir:v('ex-project'),host:v('ex-host'),repoUrl:v('ex-repo'),branch:v('ex-branch'),envFile:v('ex-env'),dbPassword:v('ex-dbpass'),webServer:v('ex-ws'),skipComposer:c('ex-skipComposer'),skipDbCreate:c('ex-skipDb'),skipVhost:c('ex-skipVhost'),...prod('ex')}; }
   else if(platform==='both'){ data={platform,m2Project:v('both-m2'),omProject:v('both-om'),webServer:v('both-ws')}; }
   if(!data.projectDir && platform!=='both'){alert('Project Dir is required');return}
   const j=await post('/api/install',data); startPoll(j.job_id);
@@ -259,6 +287,15 @@ async function doRestore(){
   const data={backup,projectDir:proj,host:v('rs-host'),dbName:v('rs-db'),dbPassword:v('rs-dbpass'),webServer:v('rs-ws'),skipDb:c('rs-skipDb'),skipFiles:c('rs-skipFiles'),skipVhost:c('rs-skipVhost'),skipBuild:c('rs-skipBuild'),force:c('rs-force')};
   const j=await post('/api/restore',data); startPoll(j.job_id);
 }
+async function doServices(){
+  const proj=v('pr-project'); if(!proj){alert('Project Dir is required');return}
+  const d={projectDir:proj,...prod('pr')}; if(d.production&&!confirm('Switch '+proj+' to production? The store is in maintenance mode while it compiles.'))return;
+  const j=await post('/api/services',d); startPoll(j.job_id);
+}
+async function doPreprod(){
+  const proj=v('pr-project'); if(!proj){alert('Project Dir is required');return}
+  const j=await post('/api/preprod',{projectDir:proj,strict:c('pr-strict')}); startPoll(j.job_id);
+}
 ['m2-project','om-project','ex-project','un-project','re-project','rs-project'].forEach(id=>{
   const el=document.getElementById(id); if(!el) return;
   el.addEventListener('input',()=>{
@@ -272,6 +309,21 @@ async function doRestore(){
 });
 </script></body></html>
 """
+def prod_args(data):
+    """--production / Redis / RabbitMQ flags from the form (empty values = the script's own defaults)."""
+    out = ""
+    if data.get("production"): out += " --production"
+    cs = str(data.get("cacheServer", ""))
+    if cs in ("redis", "valkey", "none"): out += f" --cacheServer={cs}"
+    dbs = str(data.get("redisDbs", "")).split()
+    if cs != "none" and len(dbs) == 3 and all(d.isdigit() and int(d) < 16 for d in dbs):
+        out += f" --redisCacheDb={dbs[0]} --redisPageDb={dbs[1]} --redisSessionDb={dbs[2]}"
+    mq = str(data.get("rabbitmq", ""))
+    if mq in ("true", "false"): out += f" --rabbitmq={mq}"
+    return out
+def home_path(p):
+    """Expand a leading ~ (the scripts get it single-quoted, so the shell would not)."""
+    return os.path.expanduser(str(p).strip()) if p else ""
 def shell_quote(s):
     return "'" + str(s).replace("'", "'\\''") + "'"
 def token_ok(given):
@@ -322,17 +374,21 @@ class Handler(BaseHTTPRequestHandler):
                 m2 = shell_quote(data.get("m2Project","magento2")); om = shell_quote(data.get("omProject","openmage"))
                 cmd = f"./install-magento2.sh --defaults --projectDir={m2} && ./install-openmage.sh --defaults --projectDir={om}"
             elif platform == "magento2":
-                cmd = (f"./install-magento2.sh --defaults --projectDir={shell_quote(data.get('projectDir','my-project'))} --host={shell_quote(data.get('host',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} --adminUser={shell_quote(data.get('adminUser','admin'))} --adminPassword={shell_quote(data.get('adminPassword','admin123'))} --adminEmail={shell_quote(data.get('adminEmail','admin@your-domain.com'))} --language={shell_quote(data.get('language','en_US'))} --currency={shell_quote(data.get('currency','USD'))} --timezone={shell_quote(data.get('timezone','America/Chicago'))} --local={'true' if data.get('local') else 'false'} --sampledata={'true' if data.get('sampledata') else 'false'}")
+                cmd = (f"./install-magento2.sh --defaults --projectDir={shell_quote(data.get('projectDir','my-project'))} --host={shell_quote(data.get('host',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} --adminUser={shell_quote(data.get('adminUser','admin'))} --adminPassword={shell_quote(data.get('adminPassword','admin123'))} --adminEmail={shell_quote(data.get('adminEmail','admin@your-domain.com'))} --language={shell_quote(data.get('language','en_US'))} --currency={shell_quote(data.get('currency','USD'))} --timezone={shell_quote(data.get('timezone','America/Chicago'))} --local={'true' if data.get('local') else 'false'} --sampledata={'true' if data.get('sampledata') else 'false'}" + prod_args(data))
             elif platform == "openmage":
                 cmd = (f"./install-openmage.sh --defaults --projectDir={shell_quote(data.get('projectDir','openmage'))} --host={shell_quote(data.get('host',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} --adminUser={shell_quote(data.get('adminUser','admin'))} --adminPassword={shell_quote(data.get('adminPassword','admin123'))} --adminEmail={shell_quote(data.get('adminEmail','admin@your-domain.com'))} --sampledata={'true' if data.get('sampledata') else 'false'}")
             elif platform == "existing":
-                cmd = (f"./install-existing.sh --defaults --projectDir={shell_quote(data.get('projectDir','my-project'))} --repoUrl={shell_quote(data.get('repoUrl',''))} --branch={shell_quote(data.get('branch','main'))} --host={shell_quote(data.get('host',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} --envFile={shell_quote(data.get('envFile','bk/env.php'))} " + ("--skipComposer " if data.get("skipComposer") else "") + ("--skipDbCreate " if data.get("skipDbCreate") else "") + ("--skipVhost " if data.get("skipVhost") else ""))
+                cmd = (f"./install-existing.sh --defaults --projectDir={shell_quote(data.get('projectDir','my-project'))} --repoUrl={shell_quote(data.get('repoUrl',''))} --branch={shell_quote(data.get('branch','main'))} --host={shell_quote(data.get('host',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} --envFile={shell_quote(data.get('envFile','bk/env.php'))} " + ("--skipComposer " if data.get("skipComposer") else "") + ("--skipDbCreate " if data.get("skipDbCreate") else "") + ("--skipVhost " if data.get("skipVhost") else "") + prod_args(data))
+        elif self.path == "/api/services":
+            cmd = f"./services.sh --defaults --projectDir={shell_quote(data.get('projectDir',''))}" + prod_args(data)
+        elif self.path == "/api/preprod":
+            cmd = f"./preprod-check.sh --projectDir={shell_quote(data.get('projectDir',''))}" + (" --strict" if data.get("strict") else "")
         elif self.path == "/api/uninstall":
-            cmd = (f"./uninstall.sh --defaults --projectDir={shell_quote(data.get('projectDir',''))} --host={shell_quote(data.get('host',''))} --dbName={shell_quote(data.get('dbName',''))} --backupDir={shell_quote(data.get('backupDir','/tmp/magento-backups'))} " + ("--keepDb " if data.get("keepDb") else "") + ("--keepFiles " if data.get("keepFiles") else "") + ("--keepVhost " if data.get("keepVhost") else "") + ("--keepHosts " if data.get("keepHosts") else "") + ("--noBackup " if data.get("noBackup") else ""))
+            cmd = (f"./uninstall.sh --defaults --projectDir={shell_quote(data.get('projectDir',''))} --host={shell_quote(data.get('host',''))} --dbName={shell_quote(data.get('dbName',''))} " + (f"--backupDir={shell_quote(home_path(data.get('backupDir')))} " if data.get('backupDir') else "") + ("--keepDb " if data.get("keepDb") else "") + ("--keepFiles " if data.get("keepFiles") else "") + ("--keepVhost " if data.get("keepVhost") else "") + ("--keepHosts " if data.get("keepHosts") else "") + ("--noBackup " if data.get("noBackup") else ""))
         elif self.path == "/api/reinstall":
             cmd = (f"./reinstall.sh --defaults --platform={shell_quote(data.get('platform','existing'))} --projectDir={shell_quote(data.get('projectDir',''))} --repoUrl={shell_quote(data.get('repoUrl',''))} --branch={shell_quote(data.get('branch','main'))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} " + ("--keepDb " if data.get("keepDb") else ""))
         elif self.path == "/api/restore":
-            cmd = (f"./restore.sh --defaults --backup={shell_quote(data.get('backup',''))} --projectDir={shell_quote(data.get('projectDir',''))} --host={shell_quote(data.get('host',''))} --dbName={shell_quote(data.get('dbName',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} " + ("--skipDb " if data.get("skipDb") else "") + ("--skipFiles " if data.get("skipFiles") else "") + ("--skipVhost " if data.get("skipVhost") else "") + ("--skipBuild " if data.get("skipBuild") else "") + ("--force " if data.get("force") else ""))
+            cmd = (f"./restore.sh --defaults --backup={shell_quote(home_path(data.get('backup','')))} --projectDir={shell_quote(data.get('projectDir',''))} --host={shell_quote(data.get('host',''))} --dbName={shell_quote(data.get('dbName',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} " + ("--skipDb " if data.get("skipDb") else "") + ("--skipFiles " if data.get("skipFiles") else "") + ("--skipVhost " if data.get("skipVhost") else "") + ("--skipBuild " if data.get("skipBuild") else "") + ("--force " if data.get("force") else ""))
         else:
             self.send_response(404); self.end_headers(); return
         if self.path in ("/api/install", "/api/reinstall", "/api/restore"):

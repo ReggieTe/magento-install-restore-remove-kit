@@ -10,6 +10,8 @@ set -e
 #   ./install.sh --uninstall --projectDir=my-project -> calls uninstall.sh
 #   ./install.sh --restore --backup=/tmp/...        -> calls restore.sh
 #   ./install.sh --reinstall --platform=existing --projectDir=my-project -> calls reinstall.sh
+#   ./install.sh --services --projectDir=shop       -> calls services.sh (Redis/RabbitMQ/production)
+#   ./install.sh --preprod --projectDir=shop        -> calls preprod-check.sh
 #   ./install.sh --help
 # =====================================================================
 
@@ -19,6 +21,7 @@ NON_INTERACTIVE=false
 UNINSTALL=false
 RESTORE=false
 REINSTALL=false
+DELEGATE=""
 EXTRA_ARGS=()
 
 for arg in "$@"; do
@@ -27,6 +30,8 @@ for arg in "$@"; do
     --uninstall|--remove|--delete) UNINSTALL=true ;;
     --restore) RESTORE=true ;;
     --reinstall) REINSTALL=true ;;
+    --services) DELEGATE=services.sh ;;
+    --preprod|--preprod-check) DELEGATE=preprod-check.sh ;;
     --platform=*) PLATFORM="${arg#*=}" ;;
     --m2Project=*) M2_PROJECT="${arg#*=}" ;;
     --omProject=*) OM_PROJECT="${arg#*=}" ;;
@@ -40,6 +45,12 @@ for arg in "$@"; do
       echo "  ./install.sh --defaults --platform=existing --projectDir=my-project"
       echo "  ./install.sh --defaults --platform=magento2 --webServer=nginx    (apache | nginx | auto, default auto)"
       echo "  ./install.sh --defaults --platform=both [--m2Project=magento2] [--omProject=openmage]"
+      echo ""
+      echo "PRODUCTION (Magento 2 / existing repo):"
+      echo "  ./install.sh --defaults --platform=magento2 --projectDir=shop --host=shop.example.com --production"
+      echo "  ./install.sh --defaults --platform=magento2 --projectDir=shop --production --cacheServer=valkey --redisCacheDb=3 --redisPageDb=4 --redisSessionDb=5"
+      echo "  ./install.sh --services --projectDir=shop [--production]   (add Redis/RabbitMQ to an installed project)"
+      echo "  ./install.sh --preprod --projectDir=shop [--strict]        (read-only go-live check)"
       echo ""
       echo "UNINSTALL (delegates to uninstall.sh):"
       echo "  ./install.sh --uninstall --projectDir=my-project"
@@ -69,6 +80,13 @@ for arg in "$@"; do
     *) EXTRA_ARGS+=("$arg") ;;
   esac
 done
+
+# --- SERVICES / PRE-PRODUCTION CHECK ---
+if [ -n "$DELEGATE" ]; then
+  [ -f "$SCRIPT_DIR/$DELEGATE" ] || { echo "[ERROR] $DELEGATE not found"; exit 1; }
+  chmod +x "$SCRIPT_DIR/$DELEGATE"; echo "[LAUNCHER] Delegating to $DELEGATE..."
+  exec "$SCRIPT_DIR/$DELEGATE" "${EXTRA_ARGS[@]}"
+fi
 
 # --- REINSTALL: delegate to reinstall.sh ---
 if [ "$REINSTALL" = true ]; then
@@ -111,8 +129,10 @@ if [ -z "$PLATFORM" ]; then
   echo "  5) Uninstall - Backup + Delete"
   echo "  6) Restore - From backup (same or different machine)"
   echo "  7) Reinstall - Backup + Uninstall + Install"
+  echo "  8) Redis / RabbitMQ / production for an installed Magento 2 project"
+  echo "  9) Pre-production check (read-only)"
   echo "=========================================="
-  read -p "Choose [1/2/3/4/5/6/7]: " choice
+  read -p "Choose [1-9]: " choice
   case "$choice" in
     1) PLATFORM="magento2" ;;
     2) PLATFORM="openmage" ;;
@@ -132,6 +152,12 @@ if [ -z "$PLATFORM" ]; then
       echo "[LAUNCHER] Delegating to reinstall.sh..."
       chmod +x "$SCRIPT_DIR/reinstall.sh"
       exec "$SCRIPT_DIR/reinstall.sh"
+      ;;
+    8|9)
+      f=services.sh; [ "$choice" = 9 ] && f=preprod-check.sh
+      read -p "Project directory: " p; [ -n "$p" ] || { echo "Project directory is required"; exit 1; }
+      echo "[LAUNCHER] Delegating to $f..."; chmod +x "$SCRIPT_DIR/$f"
+      exec "$SCRIPT_DIR/$f" --projectDir="$p"
       ;;
     *) echo "Invalid"; exit 1 ;;
   esac
