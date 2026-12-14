@@ -8,39 +8,30 @@ One set of scripts to install, uninstall, and reinstall Magento 2, OpenMage, or 
 - **Uninstall** — `uninstall.sh` — Auto-backup first, then deletes vhost + hosts + DB + files
 - **Launcher** — `install.sh` — Asks which mode, then calls the right script. No install/uninstall logic inside.
 - **Reinstall** — `reinstall.sh` — Calls `uninstall.sh` then `install.sh`
+- **Restore** — `restore.sh` — Restores a backup on the same or another machine (backs up whatever it replaces first)
+- **Site config** — `site.sh` — Rewrites one project's Apache/Nginx site, e.g. to give it its own PHP version (Nginx)
 
-All scripts support `--defaults` (non-interactive, use defaults, auto-confirm) and `--help`.
+All scripts support `--defaults` (non-interactive, use defaults, auto-confirm) and `--help`. Apache or Nginx: `--webServer=apache|nginx|auto`.
 
+## Web UI and Terminal UI
 
-#!/bin/bash
-# =====================================================================
-# install-web.sh - Start Web UI for Magento Installer
-# Usage: ./install-web.sh                    -> http://localhost:8000 (this machine only)
-#        ./install-web.sh --port=8080
-#        ./install-web.sh --host=0.0.0.0     -> reachable from the network (token still required)
-# The URL to open, including its ?token=..., is printed at startup.
-# =====================================================================
-set -e
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PORT="8000"
-BIND="127.0.0.1"
-for arg in "$@"; do
-  case "$arg" in
-    --port=*) PORT="${arg#*=}" ;;
-    --host=*) BIND="${arg#*=}" ;;
-    --help|-h) echo "Usage: ./install-web.sh [--port=8000] [--host=127.0.0.1]"; exit 0 ;;
-  esac
-done
-chmod +x "$SCRIPT_DIR/install.sh" "$SCRIPT_DIR/install-"*.sh "$SCRIPT_DIR/uninstall.sh" "$SCRIPT_DIR/reinstall.sh" "$SCRIPT_DIR/restore.sh" 2>/dev/null || true
-echo "=========================================="
-echo "  Magento Installer - Web UI"
-echo "  Open the URL with ?token=... printed below"
-echo "=========================================="
-if ! command -v python3 >/dev/null 2>&1; then echo "[ERROR] python3 not found. Install: sudo apt-get install -y python3"; exit 1; fi
-PORT="$PORT" HOST="$BIND" python3 "$SCRIPT_DIR/web-ui.py"
+Browser UI (Python 3, no extra packages):
 
-> **Web UI security:** it listens on `127.0.0.1` only and every request needs the token printed at startup (open the printed `http://localhost:8000/?token=...` URL). `--host=0.0.0.0` makes it reachable from the network; the token is then the only protection, so don't do that on a shared network.
+```bash
+./install-web.sh                    # http://localhost:8000 - this machine only
+./install-web.sh --port=8080        # another port
+./install-web.sh --host=0.0.0.0     # reachable from the network (token still required)
+```
 
+The URL to open, including its `?token=...`, is printed when it starts. Every request needs that token, so other people on the network, and other websites open in your browser, can't run installs or uninstalls through it. Only use `--host=0.0.0.0` on a network you trust: the token is then the only protection.
+
+Terminal menu (whiptail / dialog, falls back to plain prompts):
+
+```bash
+./ui.sh
+```
+
+Both run the same scripts as the command line, one job at a time, and show the log as it runs.
 
 > **Security note:** Never commit `auth.json` or `bk/env.php` to Git. They contain private keys and DB passwords. Keep them in `.gitignore`.
 
@@ -48,7 +39,7 @@ PORT="$PORT" HOST="$BIND" python3 "$SCRIPT_DIR/web-ui.py"
 
 ## Table of Contents
 
-1. [Quick Start](#quick-start)
+1. [Quick Start](#quick-start) · [Web UI and Terminal UI](#web-ui-and-terminal-ui)
 2. [Files](#files)
 3. [Common Flags](#common-flags) · [Web Server: Apache or Nginx](#web-server-apache-or-nginx)
 4. [Mode 1: Fresh Magento 2 — Detailed](#mode-1-fresh-magento-2--detailed)
@@ -79,8 +70,12 @@ chmod +x install.sh install-*.sh uninstall.sh reinstall.sh
 ./install-magento2.sh --help
 ./install-openmage.sh --help
 ./reinstall.sh --help
+```
+
 *Prerequisites for Magento 2 fresh install:*
 - Magento Marketplace keys in `auth.json` next to the scripts (the installer copies it to `/var/www/.config/composer/auth.json`, the Composer home used by `www-data`, before `create-project`; it stops early if no keys are found):
+
+```json
 {
   "http-basic": {
     "repo.magento.com": {
@@ -89,6 +84,8 @@ chmod +x install.sh install-*.sh uninstall.sh reinstall.sh
     }
   }
 }
+```
+
 - OpenSearch running on port 9200 (Magento 2 only, not needed for OpenMage or Existing Repo if already installed)
 - Ubuntu / Debian with `sudo` access
 - PHP will be auto-installed if missing: PHP 8.3 for Magento 2 (8.2 is also accepted), OpenMage keeps any installed PHP 8.1+ and otherwise installs 8.3
@@ -106,6 +103,7 @@ File | What it does | PHP | Search | DocumentRoot | Install Command
 `restore.sh` | Restore a backup (same or another machine) | — | — | — | —
 `ui.sh` | Terminal menu (whiptail/dialog) | — | — | — | Calls the scripts above
 `install-web.sh` + `web-ui.py` | Browser UI on `127.0.0.1:8000` (token required) | — | — | — | Calls the scripts above
+`site.sh` | Rewrite one project's site config / per-site PHP (Nginx) | chosen per site | — | — | —
 `common.sh` | Shared helpers, sourced by the scripts | — | — | — | —
 ---
 
@@ -152,11 +150,20 @@ Every installer, `restore.sh` and both UIs take `--webServer=apache|nginx|auto` 
  | Apache | Nginx
 PHP | `libapache2-mod-php<ver>` | `php<ver>-fpm` (socket `/run/php/php<ver>-fpm.sock`)
 Site file | `/etc/apache2/sites-available/<project>.conf` + `a2ensite` | `/etc/nginx/sites-available/<project>.conf` + link in `sites-enabled/`
-Magento 2 | `DocumentRoot <project>/pub`, `.htaccess` rules | `set $MAGE_ROOT <project>;` + `include <project>/nginx.conf.sample` (Magento's own config, from the project or `vendor/magento/magento2-base`). The PHP upstream `fastcgi_backend` it needs is defined once in `/etc/nginx/conf.d/magentokit-fastcgi.conf` (skipped if you already define it)
+Magento 2 | `DocumentRoot <project>/pub`, `.htaccess` rules | `set $MAGE_ROOT <project>;` + Magento's own `nginx.conf.sample` (from the project or `vendor/magento/magento2-base`), copied to `/etc/nginx/magentokit/<project>.nginx.conf.sample` with PHP pointed at the site's own upstream `fastcgi_backend_<project>` (defined in the site file)
 OpenMage | `DocumentRoot <project>` | `root <project>;` with the usual Magento 1 rules: `/app`, `/lib`, `/var`, `/shell`, dot-files etc. denied, everything else routed to `index.php`
 Logs | `/var/log/apache2/` | `/var/log/nginx/<project>.access.log` / `.error.log`
 
-Every site change is checked (`apache2ctl configtest` / `nginx -t`) before reloading; if the check fails, the new site is disabled again so the server keeps running. Note: all Nginx Magento 2 sites share one PHP-FPM version (the upstream points at the PHP the last install used).
+Every site change is checked (`apache2ctl configtest` / `nginx -t`) before reloading; if the check fails, the new site is disabled again so the server keeps running. 
+
+**PHP per site (Nginx):** each site talks to its own PHP-FPM socket (`/run/php/php<ver>-fpm.sock`), so sites on one machine can run different PHP versions. A site starts on the CLI PHP that was current when it was installed or restored. To change one site:
+
+```bash
+./site.sh --projectDir=shop-a --php=8.2     # installs php8.2-fpm + extensions if needed, rewrites only this site
+./site.sh --projectDir=shop-a               # rewrite with the current PHP, e.g. after a Magento upgrade
+```
+
+`bin/magento` and cron still use the CLI PHP: for a site on another version, run `php8.2 bin/magento ...`. With Apache (mod_php) there is one PHP version for all sites, and `site.sh` refuses a different `--php`. Sites created by an earlier version of the kit use the shared `/etc/nginx/conf.d/magentokit-fastcgi.conf` upstream; running `site.sh` once on them switches them to their own.
 
 ---
 
@@ -618,6 +625,7 @@ Problem | Fix
   ui.sh
   install-web.sh
   web-ui.py
+  site.sh
   common.sh
   README.md
   auth.json           <- your repo.magento.com keys (not committed to git)

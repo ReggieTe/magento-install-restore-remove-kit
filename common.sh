@@ -125,15 +125,23 @@ webserver_setup() {
     sudo systemctl enable apache2; sudo systemctl start apache2
   fi
 }
-# Magento's nginx.conf.sample sends PHP to an upstream named "fastcgi_backend": define it once for all sites
-# (a second definition anywhere in /etc/nginx would make nginx refuse to start).
-nginx_fastcgi_upstream() {
-  local v="$1" f=/etc/nginx/conf.d/magentokit-fastcgi.conf
-  if sudo grep -rqs --exclude=magentokit-fastcgi.conf -E "upstream[[:space:]]+fastcgi_backend" /etc/nginx; then
-    echo "[SKIP] upstream fastcgi_backend already defined elsewhere in /etc/nginx - leaving it"; return 0
+# Each Magento 2 Nginx site gets its OWN PHP-FPM version. Magento's nginx.conf.sample hard-codes
+# "fastcgi_pass fastcgi_backend;", and an upstream name is global in nginx, so each site gets:
+#   - upstream fastcgi_backend_<project>  -> /run/php/php<ver>-fpm.sock   (defined in the site file)
+#   - its own copy of the sample, /etc/nginx/magentokit/<project>.nginx.conf.sample, pointing at that upstream
+# The copy also means the Nginx config no longer depends on the project's files being present.
+NGINX_KIT_DIR=/etc/nginx/magentokit
+nginx_m2_sample() {
+  local project="$1" root="$2" src="$1" dst="$NGINX_KIT_DIR/$1.nginx.conf.sample"
+  src="$root/nginx.conf.sample"
+  [ -f "$src" ] || src="$root/vendor/magento/magento2-base/nginx.conf.sample"
+  [ -f "$src" ] || { echo "[ERROR] nginx.conf.sample not found in $root or $root/vendor/magento/magento2-base"; return 1; }
+  sudo mkdir -p "$NGINX_KIT_DIR"
+  sed -E "s/(fastcgi_pass[[:space:]]+)fastcgi_backend;/\1fastcgi_backend_$project;/" "$src" | sudo tee "$dst" > /dev/null
+  if ! grep -q "fastcgi_backend_$project;" "$dst" || grep -qE "fastcgi_pass[[:space:]]+fastcgi_backend;" "$dst"; then
+    echo "[ERROR] Could not point $dst at fastcgi_backend_$project (unexpected nginx.conf.sample format)"; return 1
   fi
-  printf '# managed by magentokit: PHP-FPM used by Magento 2 sites (nginx.conf.sample)\nupstream fastcgi_backend {\n    server unix:/run/php/php%s-fpm.sock;\n}\n' "$v" | sudo tee "$f" > /dev/null
-  echo "[OK] $f -> php$v-fpm"
+  echo "[OK] $dst (from ${src#$root/}) -> fastcgi_backend_$project"
 }
 site_file() { if [ "$WEBSERVER" = nginx ]; then echo "/etc/nginx/sites-available/$1.conf"; else echo "/etc/apache2/sites-available/$1.conf"; fi; }
 # Test the config and reload. Returns non-zero (and leaves the server untouched) if the test fails.
@@ -157,13 +165,14 @@ site_write() {
   local kind="$1" project="$2" host="$3" root="$4" v="$5" f
   f=$(site_file "$project")
   if [ "$WEBSERVER" = nginx ] && [ "$kind" = m2 ]; then
-    if [ ! -f "$root/nginx.conf.sample" ] && [ -f "$root/vendor/magento/magento2-base/nginx.conf.sample" ]; then
-      sudo cp "$root/vendor/magento/magento2-base/nginx.conf.sample" "$root/nginx.conf.sample"; echo "[OK] nginx.conf.sample copied from vendor/magento/magento2-base"
-    fi
-    [ -f "$root/nginx.conf.sample" ] || { echo "[ERROR] $root/nginx.conf.sample not found (Magento 2 ships it in the project root / vendor/magento/magento2-base)"; return 1; }
-    nginx_fastcgi_upstream "$v"
+    nginx_m2_sample "$project" "$root" || return 1
     sudo tee "$f" > /dev/null <<EOF
-# managed by magentokit - Magento 2 ($project)
+# managed by magentokit - Magento 2 ($project), PHP $v
+# Regenerate after upgrading Magento (new nginx.conf.sample) or to change this site's PHP:
+#   ./site.sh --projectDir=$project [--php=8.2]
+upstream fastcgi_backend_$project {
+    server unix:/run/php/php$v-fpm.sock;
+}
 server {
     listen 80;
     server_name $host;
@@ -171,12 +180,12 @@ server {
     set \$MAGE_DEBUG_SHOW_ARGS 0;
     access_log /var/log/nginx/$project.access.log;
     error_log /var/log/nginx/$project.error.log;
-    include $root/nginx.conf.sample;
+    include $NGINX_KIT_DIR/$project.nginx.conf.sample;
 }
 EOF
   elif [ "$WEBSERVER" = nginx ]; then
     sudo tee "$f" > /dev/null <<EOF
-# managed by magentokit - OpenMage / Magento 1 ($project)
+# managed by magentokit - OpenMage / Magento 1 ($project), PHP $v
 server {
     listen 80;
     server_name $host;
@@ -255,7 +264,7 @@ site_remove() {
     sudo systemctl reload apache2 2>/dev/null || true; echo "[OK] Apache site removed: $project"; removed=true
   fi
   if [ -f "/etc/nginx/sites-available/$project.conf" ] || [ -e "/etc/nginx/sites-enabled/$project.conf" ]; then
-    sudo rm -f "/etc/nginx/sites-enabled/$project.conf" "/etc/nginx/sites-available/$project.conf"
+    sudo rm -f "/etc/nginx/sites-enabled/$project.conf" "/etc/nginx/sites-available/$project.conf" "$NGINX_KIT_DIR/$project.nginx.conf.sample"
     { sudo nginx -t 2>/dev/null && sudo systemctl reload nginx; } || true; echo "[OK] Nginx site removed: $project"; removed=true
   fi
   [ "$removed" = true ] || echo "[SKIP] No Apache/Nginx site found for $project"
