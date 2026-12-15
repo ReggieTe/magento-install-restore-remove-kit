@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check
+        run: for f in *.sh tests/*.sh; do bash -n "$f"; done
+      - name: ShellCheck (report only until the existing findings are triaged)
+        continue-on-error: true
+        run: shellcheck --severity=warning *.sh tests/*.sh
+      - name: Argument safety
+        run: tests/test-arg-safety.sh

@@ -41,15 +41,17 @@ for arg in "$@"; do
 done
 get_val() {
   local varname="$1" default="$2" prompt="$3"
-  if [ -n "${OVERRIDES[$varname]+x}" ]; then eval "$varname=\"\${OVERRIDES[$varname]}\""; echo "[ARG] $varname = ${OVERRIDES[$varname]}"; return; fi
-  if [ "$NON_INTERACTIVE" = true ]; then eval "$varname=\"\$default\""; echo "[DEFAULT] $varname = $default"; return; fi
-  local input=""; read -p "$prompt [$default]: " input; eval "$varname=\"\${input:-\$default}\""
+  [[ "$varname" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "Invalid variable name: $varname" >&2; exit 2; }
+  if [ -n "${OVERRIDES[$varname]+x}" ]; then printf -v "$varname" '%s' "${OVERRIDES[$varname]}"; echo "[ARG] $varname = ${OVERRIDES[$varname]}"; return; fi
+  if [ "$NON_INTERACTIVE" = true ]; then printf -v "$varname" '%s' "$default"; echo "[DEFAULT] $varname = $default"; return; fi
+  local input=""; read -p "$prompt [$default]: " input; printf -v "$varname" '%s' "${input:-$default}"
 }
 get_yn() {
   local varname="$1" default="$2" prompt="$3" v
+  [[ "$varname" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "Invalid variable name: $varname" >&2; exit 2; }
   if [ -n "${OVERRIDES[$varname]+x}" ]; then v="${OVERRIDES[$varname]}"; echo "[ARG] $varname = $v";
   elif [ "$NON_INTERACTIVE" = true ]; then v="$default"; else read -p "$prompt (y/n) [$default]: " v; v="${v:-$default}"; fi
-  case "$v" in y|Y|yes|YES|true|TRUE|1) v="true" ;; *) v="false" ;; esac; eval "$varname=\"\$v\""
+  case "$v" in y|Y|yes|YES|true|TRUE|1) v="true" ;; *) v="false" ;; esac; printf -v "$varname" '%s' "$v"
 }
 echo "=========================================="; echo "  REDIS / RABBITMQ / PRODUCTION SETUP"; echo "=========================================="
 if [ -z "${OVERRIDES[projectDir]}" ]; then

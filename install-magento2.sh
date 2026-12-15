@@ -46,19 +46,21 @@ for arg in "$@"; do
 done
 get_val() {
   local varname="$1" default="$2" prompt="$3" is_secret="${4:-false}"
-  if [ -n "${OVERRIDES[$varname]+x}" ]; then eval "$varname=\"\${OVERRIDES[$varname]}\""; if [ "$is_secret" = "secret" ]; then echo "[ARG] $varname = ***"; else echo "[ARG] $varname = ${OVERRIDES[$varname]}"; fi; return; fi
-  if [ "$NON_INTERACTIVE" = true ]; then eval "$varname=\"\$default\""; if [ "$is_secret" = "secret" ]; then echo "[DEFAULT] $varname = ***"; else echo "[DEFAULT] $varname = $default"; fi; return; fi
+  [[ "$varname" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "Invalid variable name: $varname" >&2; exit 2; }
+  if [ -n "${OVERRIDES[$varname]+x}" ]; then printf -v "$varname" '%s' "${OVERRIDES[$varname]}"; if [ "$is_secret" = "secret" ]; then echo "[ARG] $varname = ***"; else echo "[ARG] $varname = ${OVERRIDES[$varname]}"; fi; return; fi
+  if [ "$NON_INTERACTIVE" = true ]; then printf -v "$varname" '%s' "$default"; if [ "$is_secret" = "secret" ]; then echo "[DEFAULT] $varname = ***"; else echo "[DEFAULT] $varname = $default"; fi; return; fi
   local input=""
   if [ "$is_secret" = "secret" ]; then read -s -p "$prompt [$default]: " input; echo ""; else read -p "$prompt [$default]: " input; fi
   if [ -z "$input" ]; then input="$default"; fi
-  eval "$varname=\"\$input\""
+  printf -v "$varname" '%s' "$input"
 }
 get_yn() {
   local varname="$1" default="$2" prompt="$3"
-  if [ -n "${OVERRIDES[$varname]+x}" ]; then local v="${OVERRIDES[$varname]}"; case "$v" in y|Y|yes|YES|true|TRUE|1) v="true" ;; *) v="false" ;; esac; eval "$varname=\"\$v\""; echo "[ARG] $varname = $v"; return; fi
-  if [ "$NON_INTERACTIVE" = true ]; then local d; case "$default" in y|Y|yes|YES|true|TRUE|1) d="true" ;; *) d="false" ;; esac; eval "$varname=\"\$d\""; echo "[DEFAULT] $varname = $d"; return; fi
+  [[ "$varname" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "Invalid variable name: $varname" >&2; exit 2; }
+  if [ -n "${OVERRIDES[$varname]+x}" ]; then local v="${OVERRIDES[$varname]}"; case "$v" in y|Y|yes|YES|true|TRUE|1) v="true" ;; *) v="false" ;; esac; printf -v "$varname" '%s' "$v"; echo "[ARG] $varname = $v"; return; fi
+  if [ "$NON_INTERACTIVE" = true ]; then local d; case "$default" in y|Y|yes|YES|true|TRUE|1) d="true" ;; *) d="false" ;; esac; printf -v "$varname" '%s' "$d"; echo "[DEFAULT] $varname = $d"; return; fi
   local input=""; read -p "$prompt (y/n) [$default]: " input; if [ -z "$input" ]; then input="$default"; fi
-  case "$input" in y|Y|yes|YES|true|TRUE) input="true" ;; *) input="false" ;; esac; eval "$varname=\"\$input\""
+  case "$input" in y|Y|yes|YES|true|TRUE) input="true" ;; *) input="false" ;; esac; printf -v "$varname" '%s' "$input"
 }
 if [ "$NON_INTERACTIVE" = true ]; then echo "=========================================="; echo "  NON-INTERACTIVE MODE - USING DEFAULTS"; echo "==========================================";
 else echo "=========================================="; echo "  MAGENTO 2.4.7-p3 INTERACTIVE INSTALLER"; echo "  Press ENTER to accept [default] value"; echo "=========================================="; echo ""; fi

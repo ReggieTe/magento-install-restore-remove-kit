@@ -926,6 +926,17 @@ cd /var/www/html/my-project && git pull && composer install && ./run.sh
 
 ---
 
+## Testing
+
+```bash
+tests/test-arg-safety.sh
+```
+
+Checks that `--key=value` overrides, prompt answers and defaults are stored as literal text and never run
+as shell code (for example a password containing `$(...)`, backticks or quotes), and that the helpers reject
+anything other than a plain variable name. It loads only the `get_val` / `get_yn` helpers, needs no root and
+changes nothing on the machine. CI runs it, plus `bash -n` on every script, on each push.
+
 ## File Structure
 
 ```text
