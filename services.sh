@@ -25,10 +25,13 @@ for arg in "$@"; do
       echo "  --cacheServer=redis|valkey|none       cache + full-page cache + sessions (default redis)"
       echo "  --redisHost=HOST --redisPort=PORT --redisPassword=PASS   (default 127.0.0.1:6379, no password)"
       echo "  --redisCacheDb=N --redisPageDb=N --redisSessionDb=N      (default 0 / 1 / 2 - give each project its own)"
+      echo "  --redisSessionPort=PORT --redisSessionHost=HOST          sessions server (local Redis: own instance on 6380)"
+      echo "  --redisMaxMemory=SIZE                 cache instance memory when the kit installs Redis (default RAM/4, e.g. 2gb)"
       echo "  --rabbitmq=true|false                 message queues on RabbitMQ (default true)"
       echo "  --amqpHost=HOST --amqpPort=PORT --amqpVhost=NAME --amqpUser=USER --amqpPassword=PASS"
       echo "                                        (default localhost:5672, vhost + user = projectDir; password: kept from env.php, else random)"
-      echo "  --production                          also: PHP production settings, production mode, indexers on schedule, cron"
+      echo "  --production                          also: PHP production settings, web server version hidden, production mode,"
+      echo "                                        indexers on schedule, cron"
       echo "  --defaults                            no prompts"
       exit 0 ;;
     --production) OVERRIDES[production]="true" ;;
@@ -75,6 +78,8 @@ if [ "$production" = true ]; then
   sudo -u www-data php bin/magento maintenance:enable
   sudo -u www-data php bin/magento setup:upgrade   # clears generated code; deploy:mode:set production recompiles it
   php_production_ini "$PHP_WANTED"
+  siteConf=$(site_existing "$projectDir" | head -1)
+  if [ -n "$siteConf" ]; then WEBSERVER=$(site_config_server "$siteConf"); webserver_harden; else echo "[SKIP] No site config for $projectDir - web server not hardened"; fi
   magento_go_production "$webRoot"
   sudo -u www-data php bin/magento maintenance:disable
 else

@@ -23,6 +23,8 @@ for arg in "$@"; do
       echo "  --searchHost=HOST --searchPort=PORT   (OpenSearch, default localhost:9200)"
       echo "  --webServer=apache|nginx|auto         (auto = the one running/installed, else apache)"
       echo "  --adminPath=NAME                      admin URL path (default admin; production: admin_<random>)"
+      echo "  --ssl=true|false --sslEmail=EMAIL     HTTPS with Let's Encrypt (public --host pointing here; email for expiry notices)"
+      echo "  --sslStaging                          Let's Encrypt test CA (untrusted cert, no rate limits) - for trying it out"
       echo ""
       echo "Production (see README 'Production installs'):"
       echo "  --production                          Redis + RabbitMQ, production mode, cron, indexers on schedule,"
@@ -30,11 +32,14 @@ for arg in "$@"; do
       echo "  --cacheServer=redis|valkey|none       cache + full-page cache + sessions (default: redis with --production, else none)"
       echo "  --redisHost=HOST --redisPort=PORT --redisPassword=PASS   (default 127.0.0.1:6379, no password)"
       echo "  --redisCacheDb=N --redisPageDb=N --redisSessionDb=N      (default 0 / 1 / 2 - give each project its own)"
+      echo "  --redisSessionPort=PORT --redisSessionHost=HOST          sessions server (production + local Redis: own instance on 6380)"
+      echo "  --redisMaxMemory=SIZE                 cache instance memory when the kit installs Redis (default RAM/4, e.g. 2gb)"
       echo "  --rabbitmq=true|false                 message queues on RabbitMQ (default: true with --production)"
       echo "  --amqpHost=HOST --amqpPort=PORT --amqpVhost=NAME --amqpUser=USER --amqpPassword=PASS"
       echo "                                        (default localhost:5672, vhost + user = projectDir, random password)"
       exit 0 ;;
     --production) OVERRIDES[production]="true" ;;
+    --sslStaging) OVERRIDES[sslStaging]="true" ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
     *) echo "Unknown arg: $arg (use --help)"; exit 1 ;;
   esac
@@ -92,13 +97,19 @@ if [ "$production" = true ] && [ "$local" = true ]; then echo "[WARN] --local=tr
 get_val "adminPath" "$adminPathDefault" "Admin URL path"
 [[ "$adminPath" =~ ^[A-Za-z0-9_]+$ ]] || { echo "[ERROR] --adminPath may only contain letters, digits and '_'"; exit 1; }
 services_read_options
+get_yn "ssl" "n" "HTTPS with Let's Encrypt? (needs a public domain pointing at this server)"
+if [ "$ssl" = true ]; then
+  get_val "sslEmail" "$adminEmail" "Email for Let's Encrypt expiry notices"
+  ssl_validate "$host" "$sslEmail" || exit 1
+  baseUrl="https://$host/"
+fi
 get_yn "startOpenSearch" "y" "Start OpenSearch automatically?"
 searchHost="${OVERRIDES[searchHost]:-localhost}"; searchPort="${OVERRIDES[searchPort]:-9200}"
 echo ""; echo "=========================================="; echo "  CONFIRM INSTALL"; echo "=========================================="
 echo "Project Dir : $projectDir"; echo "Host        : $host"; echo "URL         : $baseUrl"; echo "Web server  : ${OVERRIDES[webServer]:-auto}"
 echo "DB          : $dbName @ $dbHost (user: $dbUser)"; echo "Admin       : $adminUser / $adminEmail"
 echo "Language    : $language | Currency: $currency | Timezone: $timezone"; echo "Local       : $local | Sample Data: $sampledata"
-echo "Production  : $production | Admin path: /$adminPath"; services_summary
+echo "Production  : $production | Admin path: /$adminPath | HTTPS: $ssl"; services_summary
 echo "=========================================="
 if [ "$NON_INTERACTIVE" = false ]; then read -p "Proceed? (y/n) [y]: " confirm; confirm=${confirm:-y}; if [[ ! "$confirm" =~ ^[Yy]$ ]]; then echo "Aborted."; exit 0; fi; else echo "[AUTO] Proceeding without confirmation (--defaults)"; fi
 echo ""
@@ -180,6 +191,11 @@ sudo -u www-data env COMPOSER_HOME="$COMPOSER_HOME_DIR" COMPOSER_CACHE_DIR="$COM
 cd "$webRoot"
 # Site config is written now: the Nginx site includes $webRoot/nginx.conf.sample, which create-project just made
 site_write m2 "$projectDir" "$host" "$webRoot" "$PHP_WANTED"
+if [ "$ssl" = true ]; then
+  ssl_issue "$host" "$sslEmail" "$([ "${OVERRIDES[sslStaging]}" = true ] && echo staging)"
+  site_write m2 "$projectDir" "$host" "$webRoot" "$PHP_WANTED"   # now with HTTPS
+  SSL_ARGS=(--base-url-secure="$baseUrl" --use-secure=1 --use-secure-admin=1)
+else SSL_ARGS=(); fi
 sudo find var generated vendor pub/static pub/media app/etc -type f -exec chmod g+w {} + 2>/dev/null || true
 sudo find var generated vendor pub/static pub/media app/etc -type d -exec chmod g+ws {} + 2>/dev/null || true
 sudo chown -R www-data:www-data .; sudo chmod u+x bin/magento
@@ -196,7 +212,7 @@ sudo -u www-data php bin/magento setup:install \
   --admin-user="$adminUser" --admin-password="$adminPassword" \
   --language="$language" --currency="$currency" --timezone="$timezone" --use-rewrites="$useRewrites" \
   --search-engine=opensearch --opensearch-host="$searchHost" --opensearch-port="$searchPort" \
-  --backend-frontname="$adminPath" "${SVC_ARGS[@]}"
+  --backend-frontname="$adminPath" "${SVC_ARGS[@]}" "${SSL_ARGS[@]}"
 if [ "$local" = true ]; then echo "[INFO] Local mode - disabling 2FA"; sudo -u www-data php bin/magento module:disable Magento_AdminAdobeImsTwoFactorAuth Magento_TwoFactorAuth; fi
 if [ "$sampledata" = true ]; then
   echo "[INFO] Deploying sample data..."
@@ -209,6 +225,7 @@ fi
 langs="en_US en_GB"; case " $langs " in *" $language "*) ;; *) langs="$langs $language" ;; esac
 if [ "$production" = true ]; then
   php_production_ini "$PHP_WANTED"
+  webserver_harden
   write_run_sh "$webRoot" production "$langs"
   magento_go_production "$webRoot"
 else

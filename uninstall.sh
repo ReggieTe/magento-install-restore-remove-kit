@@ -26,11 +26,12 @@ for arg in "$@"; do
       echo "Usage: ./uninstall.sh --projectDir=NAME [options]"
       echo "  --host=HOST --dbName=NAME --dbUser=USER --dbPassword=PASS --dbHost=HOST"
       echo "  --keepDb --keepFiles --keepVhost --keepHosts --backupDir=PATH --noBackup --defaults"
+      echo "  --removeCert   also delete the Let's Encrypt certificate for the host (kept by default, so a restore keeps HTTPS)"
       echo "Backup: files.tar.gz + files.zip + db.sql.gz + db.zip + vhost.conf + env.php + crontab.txt + RESTORE.txt"
       echo "Also removes the project's Magento cron (www-data crontab) and, unless --keepDb, its local RabbitMQ vhost + user."
       exit 0 ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
-    --keepDb|--keepFiles|--keepVhost|--keepHosts|--noBackup|--skipBackup|--backup) OVERRIDES["${arg#--}"]="true" ;;
+    --keepDb|--keepFiles|--keepVhost|--keepHosts|--noBackup|--skipBackup|--backup|--removeCert) OVERRIDES["${arg#--}"]="true" ;;
     *) echo "Unknown arg: $arg"; exit 1 ;;
   esac
 done
@@ -187,6 +188,10 @@ elif [ "$keepFiles" = "false" ] && grep -qs "include $webRoot/nginx.conf.sample"
 fi
 if [ "$keepHosts" = "false" ]; then
   hosts_remove "$host"
+fi
+if [ "$(get_override removeCert false)" = true ]; then ssl_remove "$host";
+elif sudo test -f "/etc/letsencrypt/renewal/$host.conf" 2>/dev/null; then
+  echo "[INFO] Let's Encrypt certificate for $host kept (a restore reuses it). Delete it: sudo certbot delete --cert-name $host"
 fi
 if [ "$keepDb" = "false" ]; then echo "[REMOVE] Dropping DB $dbName"; db_sql -e "DROP DATABASE IF EXISTS \`$dbName\`;" && echo "[OK] DB dropped" || echo "[WARN] Could not drop DB"; fi
 if [ "$keepFiles" = "false" ]; then if [ -d "$webRoot" ]; then echo "[REMOVE] Deleting $webRoot"; sudo rm -rf "$webRoot"; echo "[OK] Files deleted"; else echo "[SKIP] Files not found"; fi; fi

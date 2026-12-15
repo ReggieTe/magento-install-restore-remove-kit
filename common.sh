@@ -159,37 +159,31 @@ site_enable() {
   if [ "$WEBSERVER" = nginx ]; then sudo rm -f "/etc/nginx/sites-enabled/$project.conf"; else sudo a2dissite -q "$project.conf"; fi
   return 1
 }
+# --- HTTPS (Let's Encrypt, webroot challenge) ---
+# Every site serves /.well-known/acme-challenge/ from ACME_ROOT over plain HTTP, so certbot can issue and renew
+# without touching the site config. site_write switches a site to HTTPS whenever a certificate for its host exists.
+ACME_ROOT=/var/www/letsencrypt
+LE_LIVE=/etc/letsencrypt/live
+ssl_cert_exists() { sudo test -f "$LE_LIVE/$1/fullchain.pem" && sudo test -f "$LE_LIVE/$1/privkey.pem"; }
+
 # site_write m2|om PROJECT HOST WEBROOT PHPVERSION
 #   m2 = Magento 2 (web root is <project>/pub), om = OpenMage / Magento 1 (web root is the project root)
+#   HTTPS + redirect from HTTP when $LE_LIVE/HOST has a certificate, else HTTP only.
 site_write() {
-  local kind="$1" project="$2" host="$3" root="$4" v="$5" f
+  local kind="$1" project="$2" host="$3" root="$4" v="$5" f body ssl=false
   f=$(site_file "$project")
-  if [ "$WEBSERVER" = nginx ] && [ "$kind" = m2 ]; then
-    nginx_m2_sample "$project" "$root" || return 1
-    sudo tee "$f" > /dev/null <<EOF
-# managed by magentokit - Magento 2 ($project), PHP $v
-# Regenerate after upgrading Magento (new nginx.conf.sample) or to change this site's PHP:
-#   ./site.sh --projectDir=$project [--php=8.2]
-upstream fastcgi_backend_$project {
-    server unix:/run/php/php$v-fpm.sock;
-}
-server {
-    listen 80;
-    server_name $host;
-    set \$MAGE_ROOT $root;
+  ssl_cert_exists "$host" && ssl=true
+  sudo mkdir -p "$ACME_ROOT"
+  if [ "$WEBSERVER" = nginx ]; then
+    if [ "$kind" = m2 ]; then
+      nginx_m2_sample "$project" "$root" || return 1
+      body="    set \$MAGE_ROOT $root;
     set \$MAGE_DEBUG_SHOW_ARGS 0;
     access_log /var/log/nginx/$project.access.log;
     error_log /var/log/nginx/$project.error.log;
-    include $NGINX_KIT_DIR/$project.nginx.conf.sample;
-}
-EOF
-  elif [ "$WEBSERVER" = nginx ]; then
-    sudo tee "$f" > /dev/null <<EOF
-# managed by magentokit - OpenMage / Magento 1 ($project), PHP $v
-server {
-    listen 80;
-    server_name $host;
-    root $root;
+    include $NGINX_KIT_DIR/$project.nginx.conf.sample;"
+    else
+      body="    root $root;
     index index.php;
     client_max_body_size 64m;
     access_log /var/log/nginx/$project.access.log;
@@ -222,14 +216,33 @@ server {
         fastcgi_param MAGE_RUN_TYPE store;
         fastcgi_read_timeout 600;
         include fastcgi_params;
-    }
-}
-EOF
+    }"
+    fi
+    {
+      echo "# managed by magentokit - $([ "$kind" = m2 ] && echo "Magento 2" || echo "OpenMage / Magento 1") ($project), PHP $v$([ "$ssl" = true ] && echo ", HTTPS")"
+      echo "# Regenerate after upgrading Magento (new nginx.conf.sample) or to change this site's PHP:"
+      echo "#   ./site.sh --projectDir=$project --host=$host [--php=8.2]"
+      if [ "$kind" = m2 ]; then printf 'upstream fastcgi_backend_%s {\n    server unix:/run/php/php%s-fpm.sock;\n}\n' "$project" "$v"; fi
+      echo "server {"
+      echo "    listen 80;"
+      echo "    server_name $host;"
+      echo "    location ^~ /.well-known/acme-challenge/ { root $ACME_ROOT; default_type text/plain; }"
+      if [ "$ssl" = true ]; then
+        echo "    location / { return 301 https://\$host\$request_uri; }"
+        echo "}"
+        echo "server {"
+        echo "    listen 443 ssl http2;"
+        echo "    server_name $host;"
+        echo "    ssl_certificate $LE_LIVE/$host/fullchain.pem;"
+        echo "    ssl_certificate_key $LE_LIVE/$host/privkey.pem;"
+        echo "    ssl_protocols TLSv1.2 TLSv1.3;"
+      fi
+      echo "$body"
+      echo "}"
+    } | sudo tee "$f" > /dev/null
   else
     local docroot="$root/pub"; [ "$kind" = om ] && docroot="$root"
-    sudo tee "$f" > /dev/null <<EOF
-<VirtualHost *:80>
-    ServerAdmin webmaster@localhost
+    body="    ServerAdmin webmaster@localhost
     DocumentRoot $docroot
     ServerName $host
     <Directory $root>
@@ -238,12 +251,81 @@ EOF
         Require all granted
     </Directory>
     ErrorLog \${APACHE_LOG_DIR}/error.log
-    CustomLog \${APACHE_LOG_DIR}/access.log combined
-</VirtualHost>
-EOF
+    CustomLog \${APACHE_LOG_DIR}/access.log combined"
+    local acme="    Alias /.well-known/acme-challenge/ $ACME_ROOT/.well-known/acme-challenge/
+    <Directory $ACME_ROOT>
+        Require all granted
+    </Directory>"
+    if [ "$ssl" = true ]; then sudo a2enmod -q ssl rewrite >/dev/null; fi
+    {
+      echo "# managed by magentokit - $([ "$kind" = m2 ] && echo "Magento 2" || echo "OpenMage / Magento 1") ($project)$([ "$ssl" = true ] && echo ", HTTPS")"
+      echo "# Regenerate: ./site.sh --projectDir=$project --host=$host"
+      echo "<VirtualHost *:80>"
+      if [ "$ssl" = true ]; then
+        echo "    ServerName $host"
+        echo "$acme"
+        echo "    RewriteEngine On"
+        echo "    RewriteCond %{REQUEST_URI} !^/\.well-known/acme-challenge/"
+        echo "    RewriteRule ^ https://$host%{REQUEST_URI} [R=301,L]"
+        echo "</VirtualHost>"
+        echo "<VirtualHost *:443>"
+        echo "$body"
+        echo "    SSLEngine on"
+        echo "    SSLCertificateFile $LE_LIVE/$host/fullchain.pem"
+        echo "    SSLCertificateKeyFile $LE_LIVE/$host/privkey.pem"
+        echo "    SSLProtocol -all +TLSv1.2 +TLSv1.3"
+      else
+        echo "$acme"
+        echo "$body"
+      fi
+      echo "</VirtualHost>"
+    } | sudo tee "$f" > /dev/null
   fi
-  echo "[OK] $WEBSERVER site written: $f"
+  echo "[OK] $WEBSERVER site written: $f$([ "$ssl" = true ] && echo " (HTTPS, certificate for $host)")"
   site_enable "$project"
+}
+# ssl_issue HOST EMAIL [staging] - Let's Encrypt certificate via the webroot challenge.
+# The site for HOST must already be enabled (site_write serves the challenge path); rewrite it afterwards.
+# ssl_validate HOST EMAIL - can Let's Encrypt issue for this? (checked before any long install step)
+ssl_validate() {
+  local host="$1" email="$2"
+  if [[ ! "$host" == *.* ]] || [[ "$host" =~ \.(local|localhost|test|example|invalid|internal|lan|home)$ ]] || [[ "$host" =~ ^[0-9.]+$ ]]; then
+    echo "[ERROR] Let's Encrypt needs a public domain name that points at this server (got '$host'). Use --host=shop.example.com"; return 1
+  fi
+  if [[ ! "$email" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] || [[ "$email" =~ @(your-domain\.com|example\.(com|org|net))$ ]]; then
+    echo "[ERROR] Let's Encrypt needs a real email for expiry notices (got '$email'). Use --sslEmail=you@yourdomain"; return 1
+  fi
+}
+ssl_issue() {
+  local host="$1" email="$2" staging="${3:-}" hook extra=()
+  ssl_validate "$host" "$email" || return 1
+  if ssl_cert_exists "$host"; then echo "[SKIP] Certificate for $host already exists (renewed automatically by certbot.timer)"; return 0; fi
+  command -v certbot >/dev/null 2>&1 || { echo "[INSTALL] certbot"; sudo apt-get install -y certbot; }
+  sudo mkdir -p "$ACME_ROOT"
+  if [ "$WEBSERVER" = nginx ]; then hook="systemctl reload nginx"; else hook="systemctl reload apache2"; fi
+  [ "$staging" = staging ] && extra=(--test-cert)
+  echo "[SSL] Requesting a certificate for $host (http://$host/.well-known/acme-challenge/ must reach this server)"
+  if ! sudo certbot certonly --webroot -w "$ACME_ROOT" -d "$host" --cert-name "$host" \
+       --non-interactive --agree-tos -m "$email" --keep-until-expiring --deploy-hook "$hook" "${extra[@]}"; then
+    echo "[ERROR] certbot could not get a certificate for $host. Check that DNS for $host points at this server"
+    echo "        and that port 80 is open. Details: /var/log/letsencrypt/letsencrypt.log"
+    return 1
+  fi
+  sudo systemctl enable --now certbot.timer 2>/dev/null || true
+  echo "[OK] Certificate for $host in $LE_LIVE/$host (auto-renewal: certbot.timer)"
+}
+# ssl_remove HOST - delete the project's certificate (uninstall)
+ssl_remove() {
+  command -v certbot >/dev/null 2>&1 || return 0
+  if sudo test -d "/etc/letsencrypt/renewal" && sudo test -f "/etc/letsencrypt/renewal/$1.conf"; then
+    sudo certbot delete --cert-name "$1" --non-interactive >/dev/null 2>&1 && echo "[OK] Let's Encrypt certificate for $1 deleted"
+  fi
+  return 0
+}
+# magento_use_https WEBROOT HOST - default store base URLs on https, HTTPS for storefront and admin
+magento_use_https() {
+  ( cd "$1" && sudo -u www-data php bin/magento setup:store-config:set --base-url="https://$2/" --base-url-secure="https://$2/" --use-secure=1 --use-secure-admin=1 \
+      && sudo -u www-data php bin/magento cache:flush ) && echo "[OK] Magento base URLs: https://$2/"
 }
 # site_kind WEBROOT -> m2 or om (what kind of project the files are)
 site_kind() { if [ -f "$1/bin/magento" ] || [ -f "$1/pub/index.php" ]; then echo m2; else echo om; fi; }
@@ -310,13 +392,25 @@ services_read_options() {
   case "$cacheServer" in redis|valkey|none) ;; *) echo "[ERROR] --cacheServer must be redis, valkey or none (got '$cacheServer')"; exit 1 ;; esac
   redisHost="${OVERRIDES[redisHost]:-127.0.0.1}"; redisPort="${OVERRIDES[redisPort]:-6379}"; redisPassword="${OVERRIDES[redisPassword]:-}"
   redisCacheDb="${OVERRIDES[redisCacheDb]:-0}"; redisPageDb="${OVERRIDES[redisPageDb]:-1}"; redisSessionDb="${OVERRIDES[redisSessionDb]:-2}"
-  local d
-  for d in "$redisCacheDb" "$redisPageDb" "$redisSessionDb"; do [[ "$d" =~ ^[0-9]+$ ]] || { echo "[ERROR] Redis DB numbers must be 0-15 (got '$d')"; exit 1; }; done
-  if [ "$cacheServer" != none ] && { [ "$redisCacheDb" = "$redisPageDb" ] || [ "$redisCacheDb" = "$redisSessionDb" ] || [ "$redisPageDb" = "$redisSessionDb" ]; }; then
-    echo "[ERROR] --redisCacheDb, --redisPageDb and --redisSessionDb must all differ (cache:flush empties the whole DB)"; exit 1
-  fi
+  redisMaxMemory="${OVERRIDES[redisMaxMemory]:-}"
   [[ "$redisPort" =~ ^[0-9]+$ ]] || { echo "[ERROR] Invalid --redisPort '$redisPort'"; exit 1; }
   check_host_name "$redisHost"
+  # Sessions get their own instance in production when Redis is local: cache may be evicted, sessions never.
+  redisSessionHost="${OVERRIDES[redisSessionHost]:-$redisHost}"
+  if [ -n "${OVERRIDES[redisSessionPort]}" ]; then redisSessionPort="${OVERRIDES[redisSessionPort]}"
+  elif { [ "$production" = true ] || [ "${1:-}" = on ]; } && _is_local "$redisHost" && [ "$redisSessionHost" = "$redisHost" ]; then redisSessionPort=6380
+  else redisSessionPort="$redisPort"; fi
+  [[ "$redisSessionPort" =~ ^[0-9]+$ ]] || { echo "[ERROR] Invalid --redisSessionPort '$redisSessionPort'"; exit 1; }
+  check_host_name "$redisSessionHost"
+  local d
+  for d in "$redisCacheDb" "$redisPageDb" "$redisSessionDb"; do [[ "$d" =~ ^[0-9]+$ ]] && [ "$d" -le 15 ] || { echo "[ERROR] Redis DB numbers must be 0-15 (got '$d')"; exit 1; }; done
+  if [ -n "$redisMaxMemory" ] && [[ ! "$redisMaxMemory" =~ ^[0-9]+(mb|gb)$ ]]; then echo "[ERROR] --redisMaxMemory must look like 512mb or 2gb"; exit 1; fi
+  if [ "$cacheServer" != none ]; then
+    if [ "$redisCacheDb" = "$redisPageDb" ]; then echo "[ERROR] --redisCacheDb and --redisPageDb must differ (cache:flush empties the whole DB)"; exit 1; fi
+    if [ "$(redis_sessions_separate && echo y)" != y ] && { [ "$redisSessionDb" = "$redisCacheDb" ] || [ "$redisSessionDb" = "$redisPageDb" ]; }; then
+      echo "[ERROR] --redisSessionDb must differ from the cache DBs when sessions share the cache server"; exit 1
+    fi
+  fi
   get_yn "rabbitmq" "$defMq" "Use RabbitMQ for message queues?"
   amqpHost="${OVERRIDES[amqpHost]:-localhost}"; amqpPort="${OVERRIDES[amqpPort]:-5672}"
   amqpVhost="${OVERRIDES[amqpVhost]:-$projectDir}"; amqpUser="${OVERRIDES[amqpUser]:-$projectDir}"; amqpPassword="${OVERRIDES[amqpPassword]:-}"
@@ -326,35 +420,104 @@ services_read_options() {
   if [ "$rabbitmq" = true ] && [ "$amqpUser" = guest ]; then echo "[ERROR] Don't use the RabbitMQ 'guest' user - pick another --amqpUser"; exit 1; fi
   check_host_name "$amqpHost"
 }
+redis_sessions_separate() { [ "$redisSessionHost:$redisSessionPort" != "$redisHost:$redisPort" ]; }
 services_summary() {
   if [ "$cacheServer" = none ]; then echo "Cache/session: files + DB (no Redis/Valkey)"
-  else echo "Cache/session: $cacheServer @ $redisHost:$redisPort (cache db $redisCacheDb, page db $redisPageDb, session db $redisSessionDb)"; fi
+  else
+    echo "Cache        : $cacheServer @ $redisHost:$redisPort (cache db $redisCacheDb, page db $redisPageDb)"
+    echo "Sessions     : $cacheServer @ $redisSessionHost:$redisSessionPort (db $redisSessionDb)$(redis_sessions_separate && echo ", own instance" || echo ", shared with the cache")"
+  fi
   if [ "$rabbitmq" = true ]; then echo "Queues       : RabbitMQ @ $amqpHost:$amqpPort (vhost $amqpVhost, user $amqpUser)"; else echo "Queues       : MySQL (no RabbitMQ)"; fi
 }
 
-# cache_server_setup redis|valkey HOST PORT [PASSWORD] - install + start locally, or check a remote one
+# RAM-based defaults: cache = RAM/4 (256 MB - 4 GB), sessions = RAM/16 (128 MB - 1 GB)
+_ram_mb() { awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo; }
+_clamp() { local v="$1"; [ "$v" -lt "$2" ] && v="$2"; [ "$v" -gt "$3" ] && v="$3"; echo "$v"; }
+kv_conf_dir() { if [ "$1" = valkey ]; then echo /etc/valkey; else echo /etc/redis; fi; }
+# kv_tune_cache redis|valkey MAXMEMORY - main instance as a pure cache: bounded memory, LRU eviction, no disk snapshots.
+# Only called when the kit installed the server itself (an existing server may be shared with other apps).
+kv_tune_cache() {
+  local kind="$1" mem="$2" conf
+  conf="$(kv_conf_dir "$kind")/$kind.conf"
+  sudo test -f "$conf" || { echo "[WARN] $conf not found - set maxmemory / maxmemory-policy by hand"; return 0; }
+  sudo sed -i '/^# magentokit start/,/^# magentokit end/d' "$conf"
+  printf '%s\n' "# magentokit start - Magento cache: evict least-recently-used keys when full, no snapshots" \
+    "maxmemory $mem" "maxmemory-policy allkeys-lru" 'save ""' "appendonly no" "# magentokit end" | sudo tee -a "$conf" > /dev/null
+  sudo systemctl restart "$kind-server"
+  echo "[OK] $kind cache instance: maxmemory $mem, allkeys-lru, no persistence ($conf)"
+}
+# kv_sessions_instance redis|valkey PORT [PASSWORD] - a second, local instance just for sessions:
+# never evicts (noeviction), snapshots to disk so a restart keeps people logged in / carts.
+kv_sessions_instance() {
+  local kind="$1" port="$2" pw="${3:-}" dir conf unit user bin mem i
+  dir=$(kv_conf_dir "$kind"); conf="$dir/magentokit-sessions.conf"; unit="magentokit-$kind-sessions"
+  user="$kind"; bin="/usr/bin/$kind-server"
+  if [ ! -x "$bin" ]; then echo "[INSTALL] $kind-server (for the sessions instance)"; sudo apt-get install -y "$kind-server" || return 1; fi
+  id "$user" >/dev/null 2>&1 || { echo "[ERROR] user '$user' missing (should come with $kind-server)"; return 1; }
+  mem="$(_clamp $(( $(_ram_mb) / 16 )) 128 1024)mb"
+  sudo mkdir -p "$dir" "/var/lib/$unit"; sudo chown "$user:$user" "/var/lib/$unit"; sudo chmod 750 "/var/lib/$unit"
+  {
+    echo "# magentokit: $kind instance for Magento sessions - never evicts, snapshots to disk"
+    echo "port $port"; echo "bind 127.0.0.1"; echo "protected-mode yes"; echo "daemonize no"; echo 'logfile ""'
+    echo "dir /var/lib/$unit"; echo "dbfilename sessions.rdb"; echo "save 300 10"; echo "appendonly no"
+    echo "databases 16"; echo "maxmemory $mem"; echo "maxmemory-policy noeviction"
+    if [ -n "$pw" ]; then echo "requirepass \"${pw//\"/\\\"}\""; fi
+  } | sudo tee "$conf" > /dev/null
+  sudo chown "root:$user" "$conf"; sudo chmod 640 "$conf"
+  sudo tee "/etc/systemd/system/$unit.service" > /dev/null <<UNIT
+[Unit]
+Description=$kind for Magento sessions (magentokit, port $port)
+After=network.target
+
+[Service]
+User=$user
+Group=$user
+ExecStart=$bin $conf
+Restart=always
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  sudo systemctl daemon-reload; sudo systemctl enable "$unit"; sudo systemctl restart "$unit"
+  for i in $(seq 1 15); do kv_ping 127.0.0.1 "$port" "$pw" && break; sleep 1; done
+  kv_ping 127.0.0.1 "$port" "$pw" || { echo "[ERROR] $unit does not answer on port $port - check: sudo journalctl -u $unit"; return 1; }
+  echo "[OK] $unit on 127.0.0.1:$port (maxmemory $mem, noeviction, snapshots in /var/lib/$unit)"
+}
+
+# cache_server_setup redis|valkey HOST PORT [PASSWORD] [cache|sessions] [tune]
+#   cache:    local port 6379 = the distro package's service (installed if missing)
+#   sessions: a local port other than 6379 = kv_sessions_instance
+#   tune:     the kit installed the cache server just now and sessions live elsewhere -> kv_tune_cache
 cache_server_setup() {
-  local kind="$1" h="$2" p="$3" pw="${4:-}" pkg i
+  local kind="$1" h="$2" p="$3" pw="${4:-}" role="${5:-cache}" tune="${6:-}" pkg i installedNow=false
   pkg="$kind-server"
   if kv_ping "$h" "$p" "$pw"; then
-    echo "[SKIP] A Redis-compatible server already answers on $h:$p - using it"
+    echo "[SKIP] A Redis-compatible server already answers on $h:$p - using it as is"
     if [ "$kind" = valkey ] && [ -n "$(kv_cli)" ] && ! kv_cmd "$h" "$p" "$pw" info server | grep -q '^valkey_version'; then
       echo "[WARN] You asked for Valkey, but the server on $h:$p is Redis - Magento works with either"
     fi
     return 0
   fi
   if ! _is_local "$h"; then echo "[ERROR] Nothing answers on $h:$p (remote $kind host - install it there, or check --redisHost/--redisPort/--redisPassword)"; exit 1; fi
-  if [ "$p" != 6379 ]; then echo "[ERROR] Nothing answers on $h:$p. A local $pkg install listens on 6379 - drop --redisPort or configure that port yourself"; exit 1; fi
+  if [ "$p" != 6379 ]; then
+    if [ "$role" = sessions ]; then kv_sessions_instance "$kind" "$p" "$pw" || exit 1; return 0; fi
+    echo "[ERROR] Nothing answers on $h:$p. The local $pkg service listens on 6379 - drop --redisPort or set that port up yourself"; exit 1
+  fi
   if dpkg -s "$pkg" >/dev/null 2>&1; then echo "[SKIP] $pkg already installed";
   elif ! apt-cache show "$pkg" >/dev/null 2>&1; then
     echo "[ERROR] $pkg is not in this machine's apt sources."
     if [ "$kind" = valkey ]; then echo "        Valkey is packaged in Debian 13+ and Ubuntu 24.10+. Use --cacheServer=redis, or install Valkey yourself and re-run (a server answering on $h:$p is used as-is)."; fi
     exit 1
-  else echo "[INSTALL] $pkg"; sudo apt-get install -y "$pkg"; fi
+  else echo "[INSTALL] $pkg"; sudo apt-get install -y "$pkg"; installedNow=true; fi
+  if [ -n "$pw" ]; then echo "[WARN] --redisPassword is not set on the local $pkg by the kit: add 'requirepass' to $(kv_conf_dir "$kind")/$kind.conf yourself"; fi
   sudo systemctl enable "$pkg"; sudo systemctl start "$pkg"
   for i in $(seq 1 15); do kv_ping "$h" "$p" "$pw" && break; sleep 1; done
   kv_ping "$h" "$p" "$pw" || { echo "[ERROR] $pkg is installed but does not answer on $h:$p - check: sudo systemctl status $pkg"; exit 1; }
   echo "[OK] $kind running on $h:$p"
+  if [ "$installedNow" = true ] && [ "$tune" = tune ]; then
+    kv_tune_cache "$kind" "${redisMaxMemory:-$(_clamp $(( $(_ram_mb) / 4 )) 256 4096)mb}"
+  fi
 }
 
 # rabbitmq_setup HOST PORT VHOST USER PASSWORD - local: install, create vhost + user; remote: check the port
@@ -390,7 +553,14 @@ rabbitmq_remove() {
 
 # services_setup - install/check what services_read_options chose. Needs $PHP_WANTED for the sockets extension.
 services_setup() {
-  if [ "$cacheServer" != none ]; then cache_server_setup "$cacheServer" "$redisHost" "$redisPort" "$redisPassword"; fi
+  if [ "$cacheServer" != none ]; then
+    if redis_sessions_separate; then
+      cache_server_setup "$cacheServer" "$redisHost" "$redisPort" "$redisPassword" cache tune
+      cache_server_setup "$cacheServer" "$redisSessionHost" "$redisSessionPort" "$redisPassword" sessions
+    else
+      cache_server_setup "$cacheServer" "$redisHost" "$redisPort" "$redisPassword" cache
+    fi
+  fi
   if [ "$rabbitmq" = true ]; then
     # Re-run: keep the password env.php already has for this user, else make one
     if [ -z "$amqpPassword" ] && [ -n "${webRoot:-}" ] && [ -f "$webRoot/app/etc/env.php" ] && [ "$(env_get "$webRoot" queue/amqp/user)" = "$amqpUser" ]; then
@@ -408,7 +578,7 @@ magento_services_args() {
   if [ "$cacheServer" != none ]; then
     SVC_ARGS+=(--cache-backend=redis --cache-backend-redis-server="$redisHost" --cache-backend-redis-port="$redisPort" --cache-backend-redis-db="$redisCacheDb"
       --page-cache=redis --page-cache-redis-server="$redisHost" --page-cache-redis-port="$redisPort" --page-cache-redis-db="$redisPageDb"
-      --session-save=redis --session-save-redis-host="$redisHost" --session-save-redis-port="$redisPort" --session-save-redis-db="$redisSessionDb")
+      --session-save=redis --session-save-redis-host="$redisSessionHost" --session-save-redis-port="$redisSessionPort" --session-save-redis-db="$redisSessionDb")
     if [ -n "$redisPassword" ]; then
       SVC_ARGS+=(--cache-backend-redis-password="$redisPassword" --page-cache-redis-password="$redisPassword" --session-save-redis-password="$redisPassword")
     fi
@@ -506,4 +676,27 @@ magento_go_production() {
     sudo -u www-data php bin/magento cache:flush
   )
   sudo crontab -u www-data -l 2>/dev/null | grep -qF "$root/bin/magento cron:run" && echo "[OK] Magento cron installed for www-data" || echo "[WARN] Magento cron not found in www-data's crontab - run: sudo -u www-data php $root/bin/magento cron:install"
+}
+
+# webserver_harden - hide server version/signature (production). Global for the web server, not per site.
+webserver_harden() {
+  if [ "$WEBSERVER" = nginx ]; then
+    if sudo nginx -T 2>/dev/null | grep -qE '^[[:space:]]*server_tokens[[:space:]]'; then
+      sudo nginx -T 2>/dev/null | grep -qE '^[[:space:]]*server_tokens[[:space:]]+off' && echo "[SKIP] nginx server_tokens already off" \
+        || echo "[WARN] nginx sets server_tokens somewhere already - set it to off by hand (sudo nginx -T | grep server_tokens)"
+    else
+      echo "server_tokens off;   # magentokit: don't send the nginx version" | sudo tee /etc/nginx/conf.d/magentokit-hardening.conf > /dev/null
+      if webserver_reload; then echo "[OK] nginx: server_tokens off"; else sudo rm -f /etc/nginx/conf.d/magentokit-hardening.conf; echo "[WARN] nginx rejected server_tokens - left as it was"; fi
+    fi
+  else
+    # zz- so it loads after Debian's security.conf (ServerTokens OS), and the last setting wins
+    sudo tee /etc/apache2/conf-available/zz-magentokit-hardening.conf > /dev/null <<'CONF'
+# magentokit: don't send the Apache version / OS, no TRACE
+ServerTokens Prod
+ServerSignature Off
+TraceEnable Off
+CONF
+    sudo a2enconf -q zz-magentokit-hardening
+    if webserver_reload; then echo "[OK] Apache: ServerTokens Prod, ServerSignature Off, TraceEnable Off"; else sudo a2disconf -q zz-magentokit-hardening; echo "[WARN] Apache rejected the hardening config - left as it was"; fi
+  fi
 }

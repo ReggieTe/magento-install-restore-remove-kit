@@ -22,8 +22,10 @@ for arg in "$@"; do
       echo "  --production   Redis + RabbitMQ (written to env.php with setup:config:set), production mode, cron,"
       echo "                 indexers on schedule, PHP OPcache settings, pre-production check (Magento 2 repos only)"
       echo "  --cacheServer=redis|valkey|none --rabbitmq=true|false and the --redis*/--amqp* flags: see ./install-magento2.sh --help"
+      echo "  --ssl=true|false --sslEmail=EMAIL [--sslStaging]   HTTPS with Let's Encrypt (public --host pointing here)"
       exit 0 ;;
     --production) OVERRIDES[production]="true" ;;
+    --sslStaging) OVERRIDES[sslStaging]="true" ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
     --skipComposer|--skipDbCreate|--skipVhost) OVERRIDES["${arg#--}"]="true" ;;
     *) echo "Unknown arg: $arg"; exit 1 ;;
@@ -68,8 +70,14 @@ get_yn "skipDbCreate" "n" "Skip DB create?"
 get_yn "skipVhost" "n" "Skip vhost/hosts setup?"
 get_yn "production" "n" "Production install? (Redis, RabbitMQ, production mode, cron)"
 services_read_options
+get_yn "ssl" "n" "HTTPS with Let's Encrypt? (needs a public domain pointing at this server)"
+if [ "$ssl" = true ]; then
+  [ "$skipVhost" = false ] || { echo "[ERROR] --ssl needs the site config: drop --skipVhost"; exit 1; }
+  get_val "sslEmail" "" "Email for Let's Encrypt expiry notices"
+  ssl_validate "$host" "$sslEmail" || exit 1
+fi
 webRoot=/var/www/html/$projectDir
-echo ""; echo "=========================================="; echo "Project : $projectDir -> $webRoot"; echo "Repo    : $repoUrl (branch: $branch)"; echo "Host    : $host -> $baseUrl"; echo "DB      : $dbName @ $dbHost"; echo "EnvFile : $envFile"; echo "Production: $production"; services_summary; echo "=========================================="
+echo ""; echo "=========================================="; echo "Project : $projectDir -> $webRoot"; echo "Repo    : $repoUrl (branch: $branch)"; echo "Host    : $host -> $baseUrl"; echo "DB      : $dbName @ $dbHost"; echo "EnvFile : $envFile"; echo "Production: $production | HTTPS: $ssl"; services_summary; echo "=========================================="
 if [ "$NON_INTERACTIVE" = false ]; then read -p "Proceed? (y/n) [y]: " confirm; confirm=${confirm:-y}; [[ "$confirm" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 0; }; fi
 # --- Existing folder that is NOT a git checkout: never delete silently (no backup would be made) ---
 if [ -d "$webRoot" ] && [ ! -d "$webRoot/.git" ] && [ "$NON_INTERACTIVE" = true ]; then
@@ -169,6 +177,10 @@ if [ "$skipComposer" = false ]; then echo "[INFO] Running composer install (this
 # Site config after clone + composer: Magento 2 vs OpenMage is decided from the files, and
 # the Nginx Magento 2 site needs nginx.conf.sample (from the repo, or from vendor/magento/magento2-base)
 if [ "$skipVhost" = false ]; then site_write "$(site_kind "$webRoot")" "$projectDir" "$host" "$webRoot" "$PHP_WANTED"; fi
+if [ "$ssl" = true ]; then
+  ssl_issue "$host" "$sslEmail" "$([ "${OVERRIDES[sslStaging]}" = true ] && echo staging)"
+  site_write "$(site_kind "$webRoot")" "$projectDir" "$host" "$webRoot" "$PHP_WANTED"   # now with HTTPS
+fi
 # Redis / RabbitMQ go into env.php before setup:upgrade, which then creates the RabbitMQ queues
 if [ "$cacheServer" != none ] || [ "$rabbitmq" = true ]; then
   if [ ! -f bin/magento ]; then echo "[WARN] Not a Magento 2 project - Redis/RabbitMQ settings skipped (configure app/etc/local.xml by hand for OpenMage)";
@@ -178,12 +190,14 @@ fi
 if [ "$production" = true ] && [ -f bin/magento ]; then
   sudo -u www-data php bin/magento setup:upgrade
   php_production_ini "$PHP_WANTED"
+  [ "$skipVhost" = true ] || webserver_harden
   magento_go_production "$webRoot"
 else
   echo "[INFO] Running ./run.sh (setup:upgrade + di:compile + static deploy)..."; bash ./run.sh   # run.sh calls "sudo -u www-data" itself - running it AS www-data fails (www-data has no sudo)
   sudo -u www-data php bin/magento deploy:mode:set developer 2>/dev/null || true
   sudo -u www-data php bin/magento cache:clean; sudo -u www-data php bin/magento cache:flush
 fi
+if [ "$ssl" = true ] && [ -f bin/magento ]; then magento_use_https "$webRoot" "$host" || echo "[WARN] Could not switch the base URLs to https - bin/magento setup:store-config:set --base-url=https://$host/ --base-url-secure=https://$host/ --use-secure=1 --use-secure-admin=1"; baseUrl="https://$host/"; fi
 echo ""; echo "=========================================="; echo "DONE - EXISTING REPO!"; echo "Store: $baseUrl"; echo "Admin: ${baseUrl}admin"; echo "Rebuild: cd $webRoot && ./run.sh"; echo "Update:  cd $webRoot && git pull && composer install && ./run.sh"; echo "=========================================="
 if [ "$production" = true ] && [ -f bin/magento ]; then
   if [ "$rabbitmq" = true ] && [ -z "${OVERRIDES[amqpPassword]}" ]; then echo "[INFO] RabbitMQ password for $amqpUser was generated - it is in $webRoot/app/etc/env.php"; fi

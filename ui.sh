@@ -145,8 +145,15 @@ ask_install_settings() {
     if yesno "Options" "Install sample data?"; then SAMPLE="true"; else SAMPLE="false"; fi
     if yesno "Options" "Local dev mode? (disables 2FA, Magento 2 only)"; then LOCAL="true"; else LOCAL="false"; fi
   fi
+  SITE_HOST="$PROJECT_DIR.magento.com.local"; SSL_ARGS=(); SCHEME=http
+  if [ "$platform" != both ] && yesno "HTTPS" "HTTPS with a Let's Encrypt certificate?\n\nNeeds a public domain whose DNS points at this server, and port 80 open to the internet."; then
+    SITE_HOST=$(inputbox "HTTPS" "Public domain (e.g. shop.example.com):" "") || return 1
+    [ -n "$SITE_HOST" ] || return 1
+    SSL_EMAIL=$(inputbox "HTTPS" "Email for Let's Encrypt expiry notices:" "") || return 1
+    SSL_ARGS=(--host="$SITE_HOST" --ssl=true --sslEmail="$SSL_EMAIL"); SCHEME=https
+  fi
   ask_webserver || return 1
-  local summary="Web server: $WEB_SERVER\nPlatform: $platform\nProject: $PROJECT_DIR\nHost: $PROJECT_DIR.magento.com.local\nDB: $PROJECT_DIR\nAdmin: $ADMIN_USER\nSample data: $SAMPLE\nLocal: $LOCAL\nProduction: $PRODUCTION ${PROD_ARGS[*]:1}"
+  local summary="Web server: $WEB_SERVER\nPlatform: $platform\nProject: $PROJECT_DIR\nHost: $SCHEME://$SITE_HOST\nDB: $PROJECT_DIR\nAdmin: $ADMIN_USER\nSample data: $SAMPLE\nLocal: $LOCAL\nProduction: $PRODUCTION ${PROD_ARGS[*]:1}"
   [ "$platform" = "both" ] && summary="$summary\nOpenMage project: $OM_PROJECT"
   [ "$platform" = "existing" ] && summary="$summary\nRepo: $REPO_URL\nBranch: $BRANCH\nEnv: $ENV_FILE"
   if ! yesno "Confirm Install" "$summary\n\nProceed?"; then return 1; fi
@@ -183,6 +190,7 @@ while true; do
     "reinstall" "Reinstall (backup + uninstall + install)" \
     "restore" "Restore Backup (same or different machine)" \
     "services" "Add Redis/RabbitMQ / go production (existing M2 project)" \
+    "ssl" "HTTPS with Let's Encrypt (installed project)" \
     "preprod" "Pre-production check (read-only)" \
     "quit" "Quit") || break
   case "$ACTION" in
@@ -192,11 +200,11 @@ while true; do
       [ "$ACTION" = "install-existing" ] && PLATFORM="existing"
       [ "$ACTION" = "install-both" ] && PLATFORM="both"
       if ask_install_settings "$PLATFORM"; then
-        ARGS=(--defaults --platform="$PLATFORM" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL" --webServer="$WEB_SERVER" "${PROD_ARGS[@]}")
+        ARGS=(--defaults --platform="$PLATFORM" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL" --webServer="$WEB_SERVER" "${PROD_ARGS[@]}" "${SSL_ARGS[@]}")
         if [ "$PLATFORM" = "both" ]; then ARGS+=(--m2Project="$PROJECT_DIR" --omProject="$OM_PROJECT"); else ARGS+=(--projectDir="$PROJECT_DIR"); fi
         [ "$PLATFORM" = "existing" ] && ARGS+=(--repoUrl="$REPO_URL" --branch="$BRANCH" --envFile="$ENV_FILE")
         LOG="/tmp/magento-install-$PROJECT_DIR.log"
-        if run_with_gauge "Installing $PLATFORM" "$LOG" ./install.sh "${ARGS[@]}"; then msgbox "Success" "Install DONE: $PROJECT_DIR\n\nStore: http://$PROJECT_DIR.magento.com.local/\nAdmin: http://$PROJECT_DIR.magento.com.local/admin\nUser: $ADMIN_USER\n\nLog: $LOG"; fi
+        if run_with_gauge "Installing $PLATFORM" "$LOG" ./install.sh "${ARGS[@]}"; then msgbox "Success" "Install DONE: $PROJECT_DIR\n\nStore: $SCHEME://$SITE_HOST/\nAdmin: see the end of the log (path is random for production)\nUser: $ADMIN_USER\n\nLog: $LOG"; fi
       fi
       ;;
     uninstall)
@@ -209,7 +217,7 @@ while true; do
       if ask_install_settings "existing"; then
         KEEP=(); if yesno "Reinstall" "Keep DB on reinstall?"; then KEEP=(--keepDb); fi
         LOG="/tmp/magento-reinstall-$PROJECT_DIR.log"
-        ARGS=(--reinstall --defaults --platform=existing --projectDir="$PROJECT_DIR" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL" --repoUrl="$REPO_URL" --branch="$BRANCH" --envFile="$ENV_FILE" --webServer="$WEB_SERVER" "${PROD_ARGS[@]}" "${KEEP[@]}")
+        ARGS=(--reinstall --defaults --platform=existing --projectDir="$PROJECT_DIR" --dbPassword="$DB_PASSWORD" --adminUser="$ADMIN_USER" --adminPassword="$ADMIN_PASS" --sampledata="$SAMPLE" --local="$LOCAL" --repoUrl="$REPO_URL" --branch="$BRANCH" --envFile="$ENV_FILE" --webServer="$WEB_SERVER" "${PROD_ARGS[@]}" "${SSL_ARGS[@]}" "${KEEP[@]}")
         if run_with_gauge "Reinstalling $PROJECT_DIR" "$LOG" ./install.sh "${ARGS[@]}"; then msgbox "Success" "Reinstall DONE: $PROJECT_DIR\nLog: $LOG"; fi
       fi
       ;;
@@ -227,6 +235,14 @@ while true; do
       yesno "Confirm" "Project: $PROJECT_DIR\nOptions: ${SVC_UI_ARGS[*]} ${SVC_PROD[*]}\n\nProceed?" || continue
       LOG="/tmp/magento-services-$PROJECT_DIR.log"
       if run_with_gauge "Services for $PROJECT_DIR" "$LOG" ./services.sh --defaults --projectDir="$PROJECT_DIR" "${SVC_UI_ARGS[@]}" "${SVC_PROD[@]}"; then msgbox "Success" "Done: $PROJECT_DIR\nNext: Pre-production check\nLog: $LOG"; fi
+      ;;
+    ssl)
+      PROJECT_DIR=$(inputbox "HTTPS" "Project directory:" "my-project") || continue
+      SITE_HOST=$(inputbox "HTTPS" "Public domain pointing at this server (e.g. shop.example.com):" "") || continue
+      SSL_EMAIL=$(inputbox "HTTPS" "Email for Let's Encrypt expiry notices:" "") || continue
+      [ -n "$PROJECT_DIR" ] && [ -n "$SITE_HOST" ] && [ -n "$SSL_EMAIL" ] || continue
+      LOG="/tmp/magento-ssl-$PROJECT_DIR.log"
+      if run_with_gauge "HTTPS for $SITE_HOST" "$LOG" ./ssl.sh --projectDir="$PROJECT_DIR" --host="$SITE_HOST" --sslEmail="$SSL_EMAIL"; then msgbox "Success" "https://$SITE_HOST/\nLog: $LOG"; fi
       ;;
     preprod)
       PROJECT_DIR=$(inputbox "Pre-production check" "Magento 2 project directory:" "my-project") || continue

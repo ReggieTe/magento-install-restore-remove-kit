@@ -12,6 +12,7 @@ One set of scripts to install, uninstall, back up, restore and reinstall Magento
 | Reinstall | `reinstall.sh` | `uninstall.sh` (with backup), then `install.sh` |
 | Site config | `site.sh` | Rewrites one project's Apache/Nginx site, e.g. to give it its own PHP version (Nginx) |
 | Services | `services.sh` | Adds Redis/Valkey + RabbitMQ to an installed Magento 2 project, optionally switches it to production |
+| HTTPS | `ssl.sh` | Let's Encrypt certificate for an installed project, site switched to HTTPS (installers: `--ssl=true`) |
 | Go-live check | `preprod-check.sh` | Read-only pre-production checklist: PASS / WARN / FAIL per check, exit code for CI |
 | Launcher | `install.sh` | Asks which mode, then calls the right script. No install/uninstall logic of its own |
 
@@ -64,6 +65,7 @@ chmod +x *.sh
 ./reinstall.sh --help
 ./site.sh --help
 ./services.sh --help
+./ssl.sh --help
 ./preprod-check.sh --help
 ```
 
@@ -124,6 +126,7 @@ Both run the same scripts as the command line, one job at a time, and show the l
 | `reinstall.sh` | Uninstall + install | — | — | — | Calls `uninstall.sh` + `install.sh` |
 | `site.sh` | Rewrite one project's site config / per-site PHP (Nginx) | chosen per site | — | — | — |
 | `services.sh` | Redis/Valkey + RabbitMQ (+ production) for an installed Magento 2 project | installed | — | — | `setup:config:set` + `setup:upgrade` |
+| `ssl.sh` | Let's Encrypt HTTPS for an installed project | — | — | — | `certbot certonly --webroot` |
 | `preprod-check.sh` | Read-only go-live checklist for a Magento 2 project | — | — | — | — |
 | `ui.sh` | Terminal menu (whiptail / dialog) | — | — | — | Calls the scripts above |
 | `install-web.sh` + `web-ui.py` | Browser UI on `127.0.0.1:8000` (token required) | — | — | — | Calls the scripts above |
@@ -169,6 +172,11 @@ These flags work on the install scripts. Uninstall and restore have their own fl
 | `--cacheServer=NAME` | `--cacheServer=valkey` | `redis`, `valkey` or `none` for cache, full-page cache and sessions. Default `redis` with `--production`, else `none` |
 | `--redisHost=HOST` / `--redisPort=PORT` / `--redisPassword=PASS` | `--redisPort=6379` | Redis/Valkey server. Default `127.0.0.1:6379`, no password |
 | `--redisCacheDb=N` / `--redisPageDb=N` / `--redisSessionDb=N` | `--redisCacheDb=3` | Redis DB numbers, default `0` / `1` / `2`. Give each project on one server its own three |
+| `--redisSessionHost=HOST` / `--redisSessionPort=PORT` | `--redisSessionPort=6380` | Sessions server. Default: own instance on `6380` with `--production` and a local Redis, else the cache server |
+| `--redisMaxMemory=SIZE` | `--redisMaxMemory=2gb` | Cache instance memory, when the kit installs Redis/Valkey. Default RAM/4 |
+| `--ssl=true/false` | `--ssl=true` | HTTPS with Let's Encrypt. `--host` must be a public domain pointing at this server |
+| `--sslEmail=EMAIL` | `--sslEmail=you@example.com` | Email for Let's Encrypt expiry notices (default: `--adminEmail`) |
+| `--sslStaging` | `--sslStaging` | Let's Encrypt test CA (untrusted certificate, no rate limits) |
 | `--rabbitmq=true/false` | `--rabbitmq=true` | Message queues on RabbitMQ. Default `true` with `--production`, else `false` (MySQL queue) |
 | `--amqpHost=HOST` / `--amqpPort=PORT` | `--amqpHost=localhost` | RabbitMQ server. Default `localhost:5672` (installed locally) |
 | `--amqpVhost=NAME` / `--amqpUser=USER` / `--amqpPassword=PASS` | `--amqpUser=shop` | RabbitMQ vhost and user. Default: both named after the project, random password |
@@ -577,6 +585,7 @@ Use `--noBackup` to skip it. That is dangerous: interactive mode asks you to typ
 | `--keepHosts` | Don't remove the hosts entry |
 | `--backupDir=PATH` | Where the backup goes (default `~/magento-backups`) |
 | `--noBackup` | Skip the backup: files and DB are lost for good. Interactive mode asks for `YES` |
+| `--removeCert` | Also delete the host's Let's Encrypt certificate (kept by default) |
 | `--defaults` | No prompts, auto-confirm |
 
 ### What it does, step by step
@@ -681,7 +690,7 @@ Restores a backup made by `uninstall.sh`, on the same or another machine.
 |---|---|
 | `--backup=PATH` | Backup folder, or a single `.tar.gz` / `.zip` / `.sql.gz` file |
 | `--projectDir=NAME` | Project to restore to (default: from the backup folder name) |
-| `--host=HOST` | Host (default `<project>.magento.com.local`) |
+| `--host=HOST` | Host (default: the backup's host from `RESTORE.txt`, else `<project>.magento.com.local`) |
 | `--dbName=NAME` | DB name (default: same as `projectDir`) |
 | `--dbHost=HOST` / `--dbUser=USER` / `--dbPassword=PASS` | DB connection (default `localhost` / `root` / `Magento_2`) |
 | `--skipDb` / `--skipFiles` / `--skipVhost` | Skip that part |
@@ -697,6 +706,8 @@ Restores a backup made by `uninstall.sh`, on the same or another machine.
 - If the target folder or DB already exists, restore asks (interactive) or needs `--force` (`--defaults`). Either way the current files and DB are **backed up first** with `uninstall.sh` into `~/magento-backups` (or `--backupDir`). If that backup fails, nothing is replaced.
 - **Site config:** if the backup's `vhost.conf` is for the same server as this machine, it is reused, with paths, host and PHP-FPM socket rewritten for the new project. Otherwise a new site is written for this machine's server.
 - `env.php` is updated with the new DB connection details.
+- **Base URLs** (Magento 2, after the rebuild): set to `https://<host>/` if this machine has a Let's Encrypt certificate for the host, else `http://<host>/`, when the restored DB says something else (another host, or HTTPS without a certificate here).
+- **Site config:** a config the kit wrote is regenerated for this machine (HTTPS if the certificate is here); a hand-written one is reused unless it points at certificates this machine doesn't have.
 - **Redis / RabbitMQ:** if the restored `env.php` uses Redis/Valkey or RabbitMQ on this machine and nothing answers, they are installed first (RabbitMQ gets the vhost, user and password from `env.php`), because `setup:upgrade` fails without them. A remote server that doesn't answer is reported as an error.
 - **Cron is not installed** for a production backup: a copy (staging, test) would otherwise send real customer emails. On the live server run `sudo -u www-data php bin/magento cron:install`.
 - If any step failed, the failures are listed at the end and the exit code is 1.
@@ -770,9 +781,10 @@ Flags are split between the two steps:
 For a live store. Magento 2 (fresh or existing repo) only; OpenMage ignores `--production`.
 
 ```bash
-# Fresh Magento 2, production
+# Fresh Magento 2, production, with HTTPS
 ./install.sh --defaults --platform=magento2 --projectDir=shop --host=shop.example.com \
-  --dbPassword=... --adminEmail=you@example.com --adminPassword=... --production
+  --dbPassword=... --adminEmail=you@example.com --adminPassword=... --production \
+  --ssl=true --sslEmail=you@example.com
 
 # Valkey instead of Redis, own Redis DBs (second store on the same server)
 ./install.sh --defaults --platform=magento2 --projectDir=shop2 --production \
@@ -784,20 +796,24 @@ For a live store. Magento 2 (fresh or existing repo) only; OpenMage ignores `--p
 # Already installed: add Redis + RabbitMQ, and optionally go production
 ./services.sh --projectDir=shop
 ./services.sh --defaults --projectDir=shop --production
+
+# Already installed: HTTPS
+./ssl.sh --projectDir=shop --host=shop.example.com --sslEmail=you@example.com
 ```
 
 ### What `--production` does
 
 | Area | Setting |
 |---|---|
-| Cache + full-page cache | Redis (or Valkey) on `127.0.0.1:6379`, DB `0` and `1` |
-| Sessions | Redis (or Valkey), DB `2` |
+| Cache + full-page cache | Redis (or Valkey) on `127.0.0.1:6379`, DB `0` and `1`. If the kit installs it: `maxmemory` RAM/4 (`--redisMaxMemory`), `allkeys-lru`, no disk snapshots |
+| Sessions | Own Redis/Valkey instance on `127.0.0.1:6380` (`magentokit-redis-sessions` service), DB `2`: `noeviction`, snapshots to disk |
 | Message queues | RabbitMQ on `localhost:5672`, own vhost and user (named after the project, random password, stored in `env.php`) |
 | Magento mode | `deploy:mode:set production` (compiles code, deploys static content) |
 | Indexers | `indexer:set-mode schedule`, then a full reindex |
 | Cron | `cron:install --force` for `www-data` (only this project's block is replaced) |
 | Admin | 2FA stays on, admin URL `admin_<random>` (or `--adminPath`), no sample data |
 | PHP | `/etc/php/<ver>/{fpm,apache2,cli}/conf.d/90-magentokit.ini`: `memory_limit 2G`, OPcache 512 MB / 60000 files, `realpath_cache_size 10M`, `display_errors Off`, `expose_php Off` |
+| Web server | Version hidden: Nginx `server_tokens off` (`conf.d/magentokit-hardening.conf`); Apache `ServerTokens Prod`, `ServerSignature Off`, `TraceEnable Off` (`conf-available/zz-magentokit-hardening.conf`) |
 | `env.php` | Not readable by other users (`chmod o-rwx`) |
 | `run.sh` | Maintenance mode on while it rebuilds |
 | Last step | [`preprod-check.sh`](#mode-9-pre-production-check) |
@@ -809,8 +825,13 @@ Each part can be used without `--production` too, e.g. `--cacheServer=redis` on 
 - `redis`: `apt install redis-server` (every Ubuntu / Debian).
 - `valkey`: `apt install valkey-server`, packaged in Debian 13+ and Ubuntu 24.10+. On older releases install Valkey yourself; a server already answering on `--redisHost:--redisPort` is used as-is, whichever it is.
 - Magento talks to both the same way (`--cache-backend=redis`).
-- **Several projects on one server:** give each its own three DB numbers. `cache:flush` empties the whole DB, so two projects sharing one flush each other's cache. The pre-production check warns about this.
-- The kit does not change the Redis/Valkey server config. Set `maxmemory` (e.g. `2gb`) and a `maxmemory-policy` there yourself; the check warns when it is unlimited.
+- **Two instances.** Cache and sessions need opposite rules when memory is full: cache entries may be thrown away, sessions (logins, carts) must not. So in production, with Redis on this machine, sessions get their own instance on port `6380`:
+  - cache (`6379`, the distro's `redis-server` / `valkey-server`): `maxmemory` RAM/4 (256 MB–4 GB, or `--redisMaxMemory=2gb`), `maxmemory-policy allkeys-lru`, no snapshots. Set in a `# magentokit` block at the end of `/etc/redis/redis.conf` (`/etc/valkey/valkey.conf`), **only when the kit installed the server itself**; an existing server may be shared with other apps and is left alone (the check warns about its settings).
+  - sessions (`6380`, systemd unit `magentokit-redis-sessions` / `magentokit-valkey-sessions`, config `/etc/redis/magentokit-sessions.conf`): `maxmemory` RAM/16 (128 MB–1 GB), `noeviction`, snapshots in `/var/lib/magentokit-<kind>-sessions`.
+  - Other choices: `--redisSessionPort=6379` shares one instance (the default without `--production`), `--redisSessionHost` / `--redisSessionPort` point at your own.
+  - `./services.sh` on a site whose sessions were on the cache instance moves them to `6380`: logged-in customers are logged out once.
+- **Several projects on one server:** give each its own three DB numbers (they can share both instances). `cache:flush` empties the whole DB, so two projects sharing one flush each other's cache. The pre-production check warns about this.
+- `--redisPassword` is used by Magento and set on the sessions instance; on the distro's instance add `requirepass` yourself.
 
 ### RabbitMQ
 
@@ -819,11 +840,21 @@ Each part can be used without `--production` too, e.g. `--cacheServer=redis` on 
 - Re-running keeps the password that is already in `env.php`.
 - Queue consumers are started by Magento's cron (`cron_consumers_runner`). For high volume run them under supervisor instead.
 
+### HTTPS (Let's Encrypt)
+
+`--ssl=true --sslEmail=EMAIL` on any installer (Magento 2, OpenMage, existing repo), or `./ssl.sh` for an installed project. Not tied to `--production`.
+
+- **Needs:** `--host` is a public domain whose DNS points at this server, and port 80 is reachable from the internet. Checked before the install starts: `.local`, `.test`, IP addresses and placeholder emails such as `admin@your-domain.com` are refused.
+- **How:** `certbot certonly --webroot` with the challenge served from `/var/www/letsencrypt` (every site the kit writes serves `/.well-known/acme-challenge/` over HTTP, before any redirect). Renewed by `certbot.timer`, which reloads the web server.
+- **Site config:** whenever `/etc/letsencrypt/live/<host>/` has a certificate, the kit writes the site as HTTPS (TLS 1.2/1.3) with a 301 redirect from HTTP. This holds for the installers, `site.sh` and `restore.sh` alike, so regenerating a site keeps HTTPS.
+- **Magento:** base URLs set to `https://<host>/`, HTTPS on the storefront and the admin (`setup:install` options, or `setup:store-config:set` for existing projects; OpenMage: `install.php --use_secure`).
+- **Trying it out:** `--sslStaging` (installers) / `--staging` (`ssl.sh`) uses Let's Encrypt's test CA: no rate limits, but browsers don't trust the certificate. Delete it before the real one: `sudo certbot delete --cert-name <host>`.
+- **Uninstall keeps the certificate** (so a restore on the same server keeps HTTPS, and reinstalls don't hit Let's Encrypt's limit of 5 duplicate certificates a week). `--removeCert` deletes it.
+- Not set: HSTS. Turn it on in Magento (Stores > Configuration > General > Web > Base URLs (Secure) > Enable HTTP Strict Transport Security) once you are sure the store stays on HTTPS: browsers then refuse plain HTTP for that domain.
+
 ### Not done for you
 
-- **HTTPS:** the site is set up on port 80. Put a certificate in front (e.g. certbot) and set the secure base URLs; the check warns until then.
-- **Web server hardening:** `server_tokens off` (Nginx) or `ServerTokens Prod` (Apache) are checked, not set.
-- **Firewall, backups, monitoring.**
+- **Firewall** (allow 80, 443, SSH; keep MySQL, Redis 6379/6380, RabbitMQ 5672 and OpenSearch 9200 local), **backups, monitoring.**
 - **Shared PHP settings:** the PHP settings file applies to every site on that PHP version.
 
 ---
@@ -841,11 +872,11 @@ Read-only: it changes nothing. Exit code `0` = no FAIL (and no WARN with `--stri
 | Area | Checks |
 |---|---|
 | Magento | Production mode, DB up to date (`setup:db:status`), maintenance mode off, all caches on, indexers on schedule and none needing a reindex, 2FA on, no sample data modules, admin URL not `/admin`, HTTPS base URLs, search engine reachable |
-| `env.php` | `MAGE_MODE`, cache / full-page cache / sessions on Redis and each answering, Redis DBs not shared with other projects in `/var/www/html`, Redis `maxmemory` and version, RabbitMQ reachable and its login working, `env.php` not world-readable |
+| `env.php` | `MAGE_MODE`, cache / full-page cache / sessions on Redis and each answering, sessions on their own instance, Redis DBs not shared with other projects in `/var/www/html`, cache server `maxmemory` + `allkeys-*` policy, session server `noeviction`, Redis version, RabbitMQ reachable and its login working, `env.php` not world-readable |
 | Cron | Cron daemon running, Magento cron in `www-data`'s crontab, last successful job less than 15 minutes ago |
 | PHP | CLI and web PHP 8.2 / 8.3; for the web PHP (FPM or Apache module, its own `php.ini`): `memory_limit`, `display_errors`, Xdebug, OPcache size, `expose_php`, `realpath_cache_size`, required extensions |
-| Services | MySQL, OpenSearch, web server, PHP-FPM, Redis/Valkey, RabbitMQ running and enabled at boot |
-| Web server | Site enabled, config test passes, version hidden, base URLs answer (through 127.0.0.1, so before DNS is switched), static content deployed |
+| Services | MySQL, OpenSearch, web server, PHP-FPM, Redis/Valkey (and the sessions instance), RabbitMQ running and enabled at boot |
+| Web server | Site enabled, config test passes, version hidden, base URLs answer (through 127.0.0.1, so before DNS is switched; HTTPS checks the certificate), Let's Encrypt certificate expiry and `certbot.timer`, static content deployed |
 | Files | No world-writable files, everything owned by `www-data`, no `auth.json` in the project, no unexpected PHP files in `pub/`, disk usage |
 
 ---
@@ -889,6 +920,8 @@ cd /var/www/html/my-project && git pull && composer install && ./run.sh
 | `valkey-server is not in this machine's apt sources` | Valkey isn't packaged for this release: use `--cacheServer=redis`, or install Valkey yourself (it is used if it answers on the port). |
 | `setup:upgrade` fails with an AMQP / connection error | RabbitMQ in `env.php` isn't reachable or the login fails: `./preprod-check.sh --projectDir=<project>` shows which; `./services.sh --projectDir=<project>` fixes a local one. |
 | Store stuck in maintenance mode | A production `./run.sh` or `services.sh --production` step failed. Fix the error, re-run, or `sudo -u www-data php bin/magento maintenance:disable`. |
+| `certbot could not get a certificate` | DNS for the host must point at this server and port 80 must be open from the internet. Test with `--sslStaging` first (no rate limits). Log: `/var/log/letsencrypt/letsencrypt.log`. |
+| Restored store redirects to the old domain | Base URLs are only corrected when the rebuild runs (not with `--skipBuild`): `bin/magento setup:store-config:set --base-url=http://<host>/ --base-url-secure=http://<host>/` |
 | Sessions / carts lost between two shops | Both use the same Redis DBs. Give each its own `--redisCacheDb` / `--redisPageDb` / `--redisSessionDb` (`./services.sh` can change them). |
 
 ---
@@ -906,6 +939,7 @@ magentokit/
   reinstall.sh
   site.sh
   services.sh
+  ssl.sh
   preprod-check.sh
   ui.sh
   install-web.sh

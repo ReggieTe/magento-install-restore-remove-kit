@@ -14,8 +14,9 @@ declare -A OVERRIDES=()
 for arg in "$@"; do
   case "$arg" in
     --defaults|--non-interactive|--yes|-y) NON_INTERACTIVE=true ;;
-    --help|-h) echo "Usage: ./install-openmage.sh [--defaults] [--projectDir=NAME] [--host=HOST] [--dbName=NAME] [--dbUser=USER] [--dbPassword=PASS] [--adminUser=USER] [--adminPassword=PASS] [--sampledata=true|false] [--webServer=apache|nginx|auto]"; exit 0 ;;
+    --help|-h) echo "Usage: ./install-openmage.sh [--defaults] [--projectDir=NAME] [--host=HOST] [--dbName=NAME] [--dbUser=USER] [--dbPassword=PASS] [--adminUser=USER] [--adminPassword=PASS] [--sampledata=true|false] [--webServer=apache|nginx|auto] [--ssl=true|false --sslEmail=EMAIL [--sslStaging]]"; exit 0 ;;
     --*=*) key="${arg%%=*}"; key="${key#--}"; val="${arg#*=}"; OVERRIDES["$key"]="$val" ;;
+    --sslStaging) OVERRIDES[sslStaging]="true" ;;
     --production) echo "[WARN] --production (Redis, RabbitMQ, production mode) is for Magento 2 only - OpenMage installs as usual" ;;
     *) echo "Unknown arg: $arg"; exit 1 ;;
   esac
@@ -59,6 +60,12 @@ get_val "language" "en_US" "Language"
 get_val "currency" "USD" "Currency"
 get_val "timezone" "America/Chicago" "Timezone"
 get_yn "sampledata" "y" "Install sample data?"
+get_yn "ssl" "n" "HTTPS with Let's Encrypt? (needs a public domain pointing at this server)"
+if [ "$ssl" = true ]; then
+  get_val "sslEmail" "$adminEmail" "Email for Let's Encrypt expiry notices"
+  ssl_validate "$host" "$sslEmail" || exit 1
+  baseUrl="https://$host/"
+fi
 webRoot=/var/www/html/$projectDir
 echo "=========================================="; echo "OpenMage Install: $baseUrl | DB: $dbName | Admin: $adminUser"; echo "=========================================="
 if [ "$NON_INTERACTIVE" = false ]; then read -p "Proceed? (y/n) [y]: " confirm; confirm=${confirm:-y}; [[ "$confirm" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 0; }; fi
@@ -112,8 +119,13 @@ db_sql -e "CREATE DATABASE IF NOT EXISTS \`$dbName\`"
 if [ "${DELETE_OLD_WEBROOT:-false}" = true ]; then sudo rm -rf "$webRoot"; echo "[OK] Deleted old $webRoot"; fi
 sudo -u www-data composer create-project --no-interaction openmage/magento-lts "$webRoot" --no-dev
 cd "$webRoot"; site_write om "$projectDir" "$host" "$webRoot" "$PHP_WANTED"
+if [ "$ssl" = true ]; then
+  ssl_issue "$host" "$sslEmail" "$([ "${OVERRIDES[sslStaging]}" = true ] && echo staging)"
+  site_write om "$projectDir" "$host" "$webRoot" "$PHP_WANTED"   # now with HTTPS
+  useSecure=yes; secureUrl="$baseUrl"
+else useSecure=no; secureUrl=""; fi
 sudo chown -R www-data:www-data .; sudo chmod -R g+w var/ media/ app/etc/ 2>/dev/null || true
-sudo -u www-data php -f install.php -- --license_agreement_accepted "yes" --locale "$language" --timezone "$timezone" --default_currency "$currency" --db_host "$dbHost" --db_name "$dbName" --db_user "$dbUser" --db_pass "$dbPassword" --url "$baseUrl" --use_rewrites "yes" --use_secure "no" --secure_base_url "" --use_secure_admin "no" --admin_firstname "$adminFirstname" --admin_lastname "$adminLastname" --admin_email "$adminEmail" --admin_username "$adminUser" --admin_password "$adminPassword"
+sudo -u www-data php -f install.php -- --license_agreement_accepted "yes" --locale "$language" --timezone "$timezone" --default_currency "$currency" --db_host "$dbHost" --db_name "$dbName" --db_user "$dbUser" --db_pass "$dbPassword" --url "$baseUrl" --use_rewrites "yes" --use_secure "$useSecure" --secure_base_url "$secureUrl" --use_secure_admin "$useSecure" --admin_firstname "$adminFirstname" --admin_lastname "$adminLastname" --admin_email "$adminEmail" --admin_username "$adminUser" --admin_password "$adminPassword"
 if [ "$sampledata" = true ]; then echo "[INFO] Installing OpenMage sample data..."; sudo -u www-data php -f shell/openmage-sample-data.php -- install 2>/dev/null || echo "[WARN] Sample data installer not found - install manually from Admin > System > Import"; fi
 sudo chown -R www-data:www-data .; sudo chmod -R g+w var/ media/ app/etc/
 echo ""; echo "=========================================="; echo "DONE - OPENMAGE!"; echo "Store: $baseUrl"; echo "Admin: ${baseUrl}admin - User: $adminUser (password as entered)"; echo "=========================================="

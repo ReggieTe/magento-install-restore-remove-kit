@@ -41,7 +41,7 @@ echo "=========================================="; echo "  REINSTALL: $PROJECT_D
 UNINSTALL_ARGS=(); INSTALL_ARGS=()
 for a in "${EXTRA_ARGS[@]}"; do
   case "$a" in
-    --keepDb|--keepFiles|--keepVhost|--keepHosts|--noBackup|--skipBackup|--backupDir=*) UNINSTALL_ARGS+=("$a") ;;
+    --keepDb|--keepFiles|--keepVhost|--keepHosts|--noBackup|--skipBackup|--backupDir=*|--removeCert) UNINSTALL_ARGS+=("$a") ;;
     --projectDir=*|--dbName=*|--dbUser=*|--dbPassword=*|--host=*|--defaults) UNINSTALL_ARGS+=("$a"); INSTALL_ARGS+=("$a") ;;
     *) INSTALL_ARGS+=("$a") ;;
   esac

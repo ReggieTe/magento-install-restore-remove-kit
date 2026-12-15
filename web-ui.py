@@ -112,6 +112,8 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
     <div><label>Cache + sessions</label><select id="m2-cache"><option value="">default (Redis if production, else none)</option><option value="redis">Redis</option><option value="valkey">Valkey</option><option value="none">None (files + DB)</option></select></div>
     <div><label>Redis DBs: cache page session</label><input id="m2-redisdbs" value="0 1 2"></div>
     <div><label>RabbitMQ</label><select id="m2-mq"><option value="">default (yes if production)</option><option value="true">Yes</option><option value="false">No (MySQL queue)</option></select></div>
+    <label class="check"><input type="checkbox" id="m2-ssl"> HTTPS with Let's Encrypt (Host must be a public domain pointing here)</label>
+    <div><label>Let's Encrypt email</label><input id="m2-sslemail" placeholder="you@yourdomain"></div>
   </div></details><br>
   <button class="btn btn-install" onclick="doInstall('magento2')">Install Magento 2</button>
 </section>
@@ -126,7 +128,9 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
     <div><label>Admin Email</label><input id="om-adminemail" value="admin@your-domain.com"></div>
     <div><label>Web server</label><select id="om-ws"><option value="auto">auto (running/installed, else Apache)</option><option value="apache">Apache (mod_php)</option><option value="nginx">Nginx (PHP-FPM)</option></select></div>
   </div><br>
-  <label class="check"><input type="checkbox" id="om-sample" checked> Install sample data</label><br>
+  <label class="check"><input type="checkbox" id="om-sample" checked> Install sample data</label>
+  <label class="check"><input type="checkbox" id="om-ssl"> HTTPS with Let's Encrypt</label>
+  <div><label>Let's Encrypt email</label><input id="om-sslemail" placeholder="you@yourdomain"></div><br>
   <button class="btn btn-install" onclick="doInstall('openmage')">Install OpenMage</button>
 </section>
 <section class="card" data-panel="existing" style="display:none">
@@ -151,6 +155,8 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
     <div><label>Cache + sessions</label><select id="ex-cache"><option value="">default (Redis if production, else none)</option><option value="redis">Redis</option><option value="valkey">Valkey</option><option value="none">None (files + DB)</option></select></div>
     <div><label>Redis DBs: cache page session</label><input id="ex-redisdbs" value="0 1 2"></div>
     <div><label>RabbitMQ</label><select id="ex-mq"><option value="">default (yes if production)</option><option value="true">Yes</option><option value="false">No (MySQL queue)</option></select></div>
+    <label class="check"><input type="checkbox" id="ex-ssl"> HTTPS with Let's Encrypt (Host must be a public domain pointing here)</label>
+    <div><label>Let's Encrypt email</label><input id="ex-sslemail" placeholder="you@yourdomain"></div>
   </div></details><br>
   <button class="btn btn-install" onclick="doInstall('existing')">Install Existing Repo</button>
 </section>
@@ -174,6 +180,12 @@ details{margin-top:12px} summary{cursor:pointer;font-weight:600}
     <label class="check"><input type="checkbox" id="pr-strict"> Check: count warnings as failures (--strict)</label>
   </div><br>
   <div class="row"><button class="btn btn-install" onclick="doServices()">Set up services</button> <button class="btn btn-reinstall" onclick="doPreprod()">Run pre-production check</button></div>
+  <h2 style="margin-top:20px">HTTPS (Let's Encrypt)</h2><p>DNS for the domain must point at this server and port 80 must be reachable from the internet.</p>
+  <div class="grid">
+    <div><label>Public domain *</label><input id="pr-sslhost" placeholder="shop.example.com"></div>
+    <div><label>Email for expiry notices *</label><input id="pr-sslemail" placeholder="you@yourdomain"></div>
+  </div><br>
+  <button class="btn btn-install" onclick="doSsl()">Get certificate + switch to HTTPS</button>
 </section>
 <section class="card" data-panel="uninstall" style="display:none">
   <h2>Uninstall — Backup First, Then Delete</h2><p>Backup is ON by default. Creates files.tar.gz + files.zip + db.sql.gz + db.zip. Type project name to confirm.</p>
@@ -243,7 +255,8 @@ document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{
 });
 function v(id){return document.getElementById(id).value.trim()}
 function c(id){return document.getElementById(id).checked}
-function prod(px){ return {production:c(px+'-prod'),cacheServer:v(px+'-cache'),redisDbs:v(px+'-redisdbs'),rabbitmq:v(px+'-mq')}; }
+function prod(px){ return {production:c(px+'-prod'),cacheServer:v(px+'-cache'),redisDbs:v(px+'-redisdbs'),rabbitmq:v(px+'-mq'),...ssl(px)}; }
+function ssl(px){ const el=document.getElementById(px+'-ssl'); return el&&el.checked?{ssl:true,sslEmail:v(px+'-sslemail')}:{}; }
 async function post(path,data){ const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Token':TOKEN},body:JSON.stringify(data)}); const j=await r.json(); if(!r.ok){alert(j.error||('HTTP '+r.status)); throw new Error(j.error)} return j; }
 function startPoll(job){ currentJob=job; clearInterval(pollTimer); pollTimer=setInterval(refreshLog,1500); refreshLog(); }
 async function refreshLog(){
@@ -260,7 +273,7 @@ function clearLog(){document.getElementById('log').textContent='Cleared.'}
 async function doInstall(platform){
   let data={platform};
   if(platform==='magento2'){ data={platform,projectDir:v('m2-project'),host:v('m2-host'),dbPassword:v('m2-dbpass'),adminUser:v('m2-adminuser'),adminPassword:v('m2-adminpass'),adminEmail:v('m2-adminemail'),language:v('m2-lang'),currency:v('m2-currency'),timezone:v('m2-tz'),webServer:v('m2-ws'),local:c('m2-local'),sampledata:c('m2-sample'),...prod('m2')}; if(data.production&&(data.local||data.sampledata)&&!confirm('Production install with local mode / sample data ticked - continue anyway?'))return; }
-  else if(platform==='openmage'){ data={platform,projectDir:v('om-project'),host:v('om-host'),dbPassword:v('om-dbpass'),adminUser:v('om-adminuser'),adminPassword:v('om-adminpass'),adminEmail:v('om-adminemail'),webServer:v('om-ws'),sampledata:c('om-sample')}; }
+  else if(platform==='openmage'){ data={platform,projectDir:v('om-project'),host:v('om-host'),dbPassword:v('om-dbpass'),adminUser:v('om-adminuser'),adminPassword:v('om-adminpass'),adminEmail:v('om-adminemail'),webServer:v('om-ws'),sampledata:c('om-sample'),...ssl('om')}; }
   else if(platform==='existing'){ data={platform,projectDir:v('ex-project'),host:v('ex-host'),repoUrl:v('ex-repo'),branch:v('ex-branch'),envFile:v('ex-env'),dbPassword:v('ex-dbpass'),webServer:v('ex-ws'),skipComposer:c('ex-skipComposer'),skipDbCreate:c('ex-skipDb'),skipVhost:c('ex-skipVhost'),...prod('ex')}; }
   else if(platform==='both'){ data={platform,m2Project:v('both-m2'),omProject:v('both-om'),webServer:v('both-ws')}; }
   if(!data.projectDir && platform!=='both'){alert('Project Dir is required');return}
@@ -292,6 +305,11 @@ async function doServices(){
   const d={projectDir:proj,...prod('pr')}; if(d.production&&!confirm('Switch '+proj+' to production? The store is in maintenance mode while it compiles.'))return;
   const j=await post('/api/services',d); startPoll(j.job_id);
 }
+async function doSsl(){
+  const proj=v('pr-project'), host=v('pr-sslhost'), email=v('pr-sslemail');
+  if(!proj||!host||!email){alert('Project Dir, domain and email are required');return}
+  const j=await post('/api/ssl',{projectDir:proj,host,sslEmail:email}); startPoll(j.job_id);
+}
 async function doPreprod(){
   const proj=v('pr-project'); if(!proj){alert('Project Dir is required');return}
   const j=await post('/api/preprod',{projectDir:proj,strict:c('pr-strict')}); startPoll(j.job_id);
@@ -320,6 +338,7 @@ def prod_args(data):
         out += f" --redisCacheDb={dbs[0]} --redisPageDb={dbs[1]} --redisSessionDb={dbs[2]}"
     mq = str(data.get("rabbitmq", ""))
     if mq in ("true", "false"): out += f" --rabbitmq={mq}"
+    if data.get("ssl"): out += f" --ssl=true --sslEmail={shell_quote(data.get('sslEmail',''))}"
     return out
 def home_path(p):
     """Expand a leading ~ (the scripts get it single-quoted, so the shell would not)."""
@@ -376,11 +395,13 @@ class Handler(BaseHTTPRequestHandler):
             elif platform == "magento2":
                 cmd = (f"./install-magento2.sh --defaults --projectDir={shell_quote(data.get('projectDir','my-project'))} --host={shell_quote(data.get('host',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} --adminUser={shell_quote(data.get('adminUser','admin'))} --adminPassword={shell_quote(data.get('adminPassword','admin123'))} --adminEmail={shell_quote(data.get('adminEmail','admin@your-domain.com'))} --language={shell_quote(data.get('language','en_US'))} --currency={shell_quote(data.get('currency','USD'))} --timezone={shell_quote(data.get('timezone','America/Chicago'))} --local={'true' if data.get('local') else 'false'} --sampledata={'true' if data.get('sampledata') else 'false'}" + prod_args(data))
             elif platform == "openmage":
-                cmd = (f"./install-openmage.sh --defaults --projectDir={shell_quote(data.get('projectDir','openmage'))} --host={shell_quote(data.get('host',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} --adminUser={shell_quote(data.get('adminUser','admin'))} --adminPassword={shell_quote(data.get('adminPassword','admin123'))} --adminEmail={shell_quote(data.get('adminEmail','admin@your-domain.com'))} --sampledata={'true' if data.get('sampledata') else 'false'}")
+                cmd = (f"./install-openmage.sh --defaults --projectDir={shell_quote(data.get('projectDir','openmage'))} --host={shell_quote(data.get('host',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} --adminUser={shell_quote(data.get('adminUser','admin'))} --adminPassword={shell_quote(data.get('adminPassword','admin123'))} --adminEmail={shell_quote(data.get('adminEmail','admin@your-domain.com'))} --sampledata={'true' if data.get('sampledata') else 'false'}" + prod_args({"ssl": data.get("ssl"), "sslEmail": data.get("sslEmail")}))
             elif platform == "existing":
                 cmd = (f"./install-existing.sh --defaults --projectDir={shell_quote(data.get('projectDir','my-project'))} --repoUrl={shell_quote(data.get('repoUrl',''))} --branch={shell_quote(data.get('branch','main'))} --host={shell_quote(data.get('host',''))} --dbPassword={shell_quote(data.get('dbPassword','Magento_2'))} --envFile={shell_quote(data.get('envFile','bk/env.php'))} " + ("--skipComposer " if data.get("skipComposer") else "") + ("--skipDbCreate " if data.get("skipDbCreate") else "") + ("--skipVhost " if data.get("skipVhost") else "") + prod_args(data))
         elif self.path == "/api/services":
             cmd = f"./services.sh --defaults --projectDir={shell_quote(data.get('projectDir',''))}" + prod_args(data)
+        elif self.path == "/api/ssl":
+            cmd = f"./ssl.sh --projectDir={shell_quote(data.get('projectDir',''))} --host={shell_quote(data.get('host',''))} --sslEmail={shell_quote(data.get('sslEmail',''))}"
         elif self.path == "/api/preprod":
             cmd = f"./preprod-check.sh --projectDir={shell_quote(data.get('projectDir',''))}" + (" --strict" if data.get("strict") else "")
         elif self.path == "/api/uninstall":

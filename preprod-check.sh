@@ -119,17 +119,33 @@ if [ ${#REDIS_DBS[@]} -gt 0 ]; then
     done
   done
   if [ -z "$clash" ]; then pass "Redis DBs not shared with other projects in /var/www/html"; else warn "Redis DBs shared with:$clash - give each project its own --redisCacheDb/--redisPageDb/--redisSessionDb"; fi
+  # Cache and sessions want opposite eviction rules, so they belong on separate instances
+  cacheSrv=$(env_get "$webRoot" cache/frontend/default/backend_options/server || true):$(env_get "$webRoot" cache/frontend/default/backend_options/port || echo 6379)
+  sessSrv=""; [ "$sessSave" = redis ] && sessSrv=$(env_get "$webRoot" session/redis/host || echo 127.0.0.1):$(env_get "$webRoot" session/redis/port || echo 6379)
+  if [ -n "$sessSrv" ] && [ "$sessSrv" = "$cacheSrv" ]; then
+    warn "Sessions share the cache's Redis/Valkey ($cacheSrv): when memory fills, either cache writes fail or sessions (logins, carts) get evicted. Separate instance: ./services.sh --projectDir=$projectDir --redisSessionPort=6380"
+  elif [ -n "$sessSrv" ]; then pass "Sessions on their own Redis/Valkey instance ($sessSrv)"; fi
   # Server-side settings (needs redis-cli / valkey-cli)
-  IFS=: read -r rh rp rpw <<< "${REDIS_SERVERS[0]}"
   if [ -n "$(kv_cli)" ]; then
-    mm=$(kv_cmd "$rh" "$rp" "$rpw" config get maxmemory | sed -n 2p)
-    pol=$(kv_cmd "$rh" "$rp" "$rpw" config get maxmemory-policy | sed -n 2p)
-    if [ -z "$mm" ]; then info "Could not read maxmemory (CONFIG disabled?)"
-    elif [ "$mm" = 0 ]; then warn "Redis/Valkey maxmemory is unlimited - set maxmemory (e.g. 2gb) and maxmemory-policy in its config so cache can't eat all RAM"
-    else pass "Redis/Valkey maxmemory $((mm/1048576)) MB, policy $pol"; fi
-    ver=$(kv_cmd "$rh" "$rp" "$rpw" info server | tr -d '\r' | grep -E '^(valkey_version|redis_version):' | head -1)
-    case "${ver#*:}" in [0-6].*) warn "Server is ${ver/:/ } - Magento 2.4.7 is supported on Redis 7.2 / Valkey 8" ;; "") ;; *) pass "${ver/:/ }" ;; esac
-  else info "redis-cli / valkey-cli not installed - skipped maxmemory/version checks"; fi
+    kv_server_check() {   # kv_server_check ROLE HOST:PORT PASSWORD
+      local role="$1" h="${2%%:*}" p="${2##*:}" pw="$3" mm pol ver
+      mm=$(kv_cmd "$h" "$p" "$pw" config get maxmemory | sed -n 2p)
+      pol=$(kv_cmd "$h" "$p" "$pw" config get maxmemory-policy | sed -n 2p)
+      if [ -z "$mm" ]; then info "$role server $2: could not read its config (CONFIG disabled?)"; return; fi
+      if [ "$role" = Cache ]; then
+        if [ "$mm" = 0 ]; then warn "Cache server $2: maxmemory unlimited - cache can take all RAM (set maxmemory + maxmemory-policy allkeys-lru)"
+        elif [[ "$pol" != allkeys-* ]]; then warn "Cache server $2: maxmemory-policy $pol - when full, cache writes fail; use allkeys-lru"
+        else pass "Cache server $2: maxmemory $((mm/1048576)) MB, $pol"; fi
+      else
+        if [ "$pol" != noeviction ]; then warn "Session server $2: maxmemory-policy $pol - sessions (logins, carts) can be evicted; use noeviction"
+        else pass "Session server $2: noeviction$([ "$mm" != 0 ] && echo ", maxmemory $((mm/1048576)) MB")"; fi
+      fi
+      ver=$(kv_cmd "$h" "$p" "$pw" info server | tr -d '\r' | grep -E '^(valkey_version|redis_version):' | head -1)
+      case "${ver#*:}" in [0-6].*) warn "$role server $2 is ${ver/:/ } - Magento 2.4.7 is supported on Redis 7.2 / Valkey 8" ;; *) ;; esac
+    }
+    kv_server_check Cache "$cacheSrv" "$(env_get "$webRoot" cache/frontend/default/backend_options/password || true)"
+    if [ -n "$sessSrv" ] && [ "$sessSrv" != "$cacheSrv" ]; then kv_server_check Session "$sessSrv" "$(env_get "$webRoot" session/redis/password || true)"; fi
+  else info "redis-cli / valkey-cli not installed - skipped maxmemory / eviction / version checks"; fi
 fi
 amqpHost=$(env_get "$webRoot" queue/amqp/host || true)
 if [ -n "$amqpHost" ]; then
@@ -214,6 +230,7 @@ for s in "${REDIS_SERVERS[@]:0:1}"; do
     if systemctl cat valkey-server >/dev/null 2>&1 && systemctl is-active --quiet valkey-server; then svc_check valkey-server "Valkey"; else svc_check redis-server "Redis"; fi
   fi
 done
+for u in magentokit-redis-sessions magentokit-valkey-sessions; do systemctl cat "$u" >/dev/null 2>&1 && svc_check "$u" "Session instance ($u)"; done
 if [ -n "$amqpHost" ] && _is_local "$amqpHost"; then svc_check rabbitmq-server "RabbitMQ"; fi
 
 # ---------------------------------------------------------------- Web server + HTTP
@@ -221,11 +238,13 @@ section "Web server"
 if [ "$WEBSERVER" = nginx ]; then
   [ -e "/etc/nginx/sites-enabled/$projectDir.conf" ] && pass "Nginx site enabled" || fail "Nginx site not enabled"
   if sudo nginx -t >/dev/null 2>&1; then pass "nginx -t OK"; else fail "nginx -t fails"; fi
-  sudo nginx -T 2>/dev/null | grep -qE '^[[:space:]]*server_tokens[[:space:]]+off' && pass "server_tokens off" || warn "Nginx sends its version: add 'server_tokens off;' to the http block"
+  sudo nginx -T 2>/dev/null | grep -qE '^[[:space:]]*server_tokens[[:space:]]+off' && pass "server_tokens off" || warn "Nginx sends its version: ./services.sh --production adds 'server_tokens off;' (or add it to the http block)"
 elif [ "$WEBSERVER" = apache ]; then
   [ -e "/etc/apache2/sites-enabled/$projectDir.conf" ] && pass "Apache site enabled" || fail "Apache site not enabled"
   if sudo apache2ctl configtest >/dev/null 2>&1; then pass "apache2ctl configtest OK"; else fail "apache2ctl configtest fails"; fi
-  grep -rqsE '^[[:space:]]*ServerTokens[[:space:]]+Prod' /etc/apache2/conf-enabled/ /etc/apache2/apache2.conf && pass "ServerTokens Prod" || warn "Apache sends its version: set 'ServerTokens Prod' and 'ServerSignature Off' (conf-available/security.conf)"
+  # conf-enabled/ holds symlinks, read in name order after apache2.conf: the LAST ServerTokens wins
+  lastTokens=$(cat /etc/apache2/apache2.conf /etc/apache2/conf-enabled/*.conf 2>/dev/null | grep -E '^[[:space:]]*ServerTokens[[:space:]]' | tail -1 | awk '{print $2}')
+  [ "$lastTokens" = Prod ] && pass "ServerTokens Prod" || warn "Apache sends its version (ServerTokens ${lastTokens:-Full}): ./services.sh --production sets ServerTokens Prod, or edit conf-available/security.conf"
 fi
 if command -v curl >/dev/null 2>&1 && [ -n "$secureUrl$unsecureUrl" ]; then
   for url in $(printf '%s\n%s\n' "$unsecureUrl" "$secureUrl" | sort -u); do
@@ -234,6 +253,15 @@ if command -v curl >/dev/null 2>&1 && [ -n "$secureUrl$unsecureUrl" ]; then
     case "$code" in 200|301|302) pass "$url answers HTTP $code" ;; 000) fail "$url: no answer (or TLS certificate invalid)" ;; *) fail "$url answers HTTP $code" ;; esac
   done
 else info "curl not installed - skipped HTTP check"; fi
+certHost="${secureUrl#*://}"; certHost="${certHost%%/*}"; certHost="${certHost%%:*}"
+if [ -n "$certHost" ] && sudo test -f "$LE_LIVE/$certHost/fullchain.pem"; then
+  end=$(sudo openssl x509 -enddate -noout -in "$LE_LIVE/$certHost/fullchain.pem" 2>/dev/null | cut -d= -f2)
+  days=$(( ( $(date -d "$end" +%s 2>/dev/null || echo 0) - $(date +%s) ) / 86400 ))
+  if [ "$days" -lt 7 ]; then fail "Certificate for $certHost expires in $days days - check: sudo certbot renew --dry-run"
+  elif [ "$days" -lt 21 ]; then warn "Certificate for $certHost expires in $days days (renewal normally happens at 30) - check: sudo certbot renew --dry-run"
+  else pass "Certificate for $certHost valid for $days more days"; fi
+  if systemctl cat certbot.timer >/dev/null 2>&1; then svc_check certbot.timer "Certificate auto-renewal"; else warn "certbot.timer not found - make sure 'certbot renew' runs regularly"; fi
+elif [[ "$secureUrl" == https://* ]]; then info "No Let's Encrypt certificate for $certHost on this machine (TLS elsewhere, e.g. a load balancer?) - ./ssl.sh gets one"; fi
 if [ -n "$(ls -A pub/static/frontend 2>/dev/null)" ]; then pass "Static content deployed (pub/static/frontend)"; else fail "No static content in pub/static/frontend - run ./run.sh or setup:static-content:deploy"; fi
 
 # ---------------------------------------------------------------- Files
